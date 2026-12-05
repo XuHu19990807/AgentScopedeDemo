@@ -94,6 +94,7 @@ app:
   # 标绘图标外部目录（可用本地已有图片，前端通过 /plot-images/xxx.png 引用）
   plot:
     images-dir: ${PLOT_IMAGES_DIR:./plot-images}
+    config-dir: ${PLOT_CONFIG_DIR:./plot-config}
   # 管理接口令牌；为空时仅允许本机访问管理接口
   admin-token: ${ADMIN_TOKEN:}
   # ========== 用户身份 / 单点登录 ==========
@@ -185,12 +186,33 @@ rag:
     # 小于该字符数的碎片块直接丢弃
     min-chars: ${RAG_CHUNK_MIN_CHARS:20}
   embed:
-    # 批量向量化时单次请求的文本条数（OpenAI 兼容接口支持 input 数组）
-    batch-size: ${RAG_EMBED_BATCH_SIZE:16}
+    # 单个请求的最大条数：本地低算力模型（bge-m3 等）对请求体量很敏感，
+    # 整篇文档一次请求会算到网关超时（表现为 30s 读超时 + 非 JSON 响应）
+    batch-size: ${RAG_EMBED_BATCH_SIZE:8}
+    # 单个请求的估算 token 上限（与 batch-size 共同切批）
+    max-tokens-per-request: ${RAG_EMBED_MAX_TOKENS_PER_REQUEST:4096}
+    # 全局同时进行的请求数；本地模型建议 1，避免把服务打满
+    max-concurrent: ${RAG_EMBED_MAX_CONCURRENT:1}
+    # 相邻请求最小间隔（毫秒），给本地模型留喘息时间
+    throttle-ms: ${RAG_EMBED_THROTTLE_MS:100}
+    connect-timeout-ms: ${RAG_EMBED_CONNECT_TIMEOUT_MS:10000}
+    # 入库批量请求的读超时：8 条在低算力模型上可能需要数十秒
+    read-timeout-ms: ${RAG_EMBED_READ_TIMEOUT_MS:120000}
+    # 查询侧单条请求的超时：检索不能被入库拖住
+    query-timeout-ms: ${RAG_EMBED_QUERY_TIMEOUT_MS:30000}
     # 向量维度；0 = 用一次探针请求自动探测（必须与 Milvus 集合 DIM 一致）
     dimension: ${RAG_EMBED_DIMENSION:0}
-    # 单条 embedding 失败后的重试次数
+    # 整批失败后的重试次数（仅 5xx/429/超时等可重试错误）
     retries: ${RAG_EMBED_RETRIES:2}
+    # 重试退避基数（毫秒）
+    retry-backoff-ms: ${RAG_EMBED_RETRY_BACKOFF_MS:500}
+    # 整批最终失败时二分拆批，定位坏块并保住其它块
+    split-on-failure: ${RAG_EMBED_SPLIT_ON_FAILURE:true}
+  ingest:
+    # 异步入库：上传接口立即返回，解析/切块/向量化在后台单线程完成
+    async: ${RAG_INGEST_ASYNC:true}
+    # 队列容量；满后上传返回 429，避免无限堆积
+    queue-capacity: ${RAG_INGEST_QUEUE_CAPACITY:50}
   retrieve:
     # 最终注入模型的片段数
     top-k: ${RAG_TOP_K:8}
@@ -235,19 +257,26 @@ rag:
   agentic:
     # knowledge Agent 是否可用 searchKnowledge/readChunk 工具做多轮主动检索
     enabled: ${RAG_AGENTIC_ENABLED:true}
-  # 精排：DashScope 兼容 text-rerank，对 RRF 候选重排；接口不可达自动退回 RRF 顺序
+  # 精排：默认沿用 DashScope text-rerank（body-style=dashscope），保证已有部署升级后行为不变。
+  # 内网无鉴权重排服务：把 base-url 指到完整路径（如 http://host:port/v1/rerank）、
+  # api-key 留空、body-style=flat、model 填服务声明的模型名（如 BAAI/bge-reranker-v2-m3）。
+  # 三者都可用环境变量覆盖：RAG_RERANK_BASE_URL / RAG_RERANK_API_KEY / RAG_RERANK_BODY_STYLE / RAG_RERANK_MODEL。
   rerank:
     enabled: ${RAG_RERANK_ENABLED:true}
     base-url: ${RAG_RERANK_BASE_URL:https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
     api-key: ${RAG_RERANK_API_KEY:}
     model: ${RAG_RERANK_MODEL:gte-rerank-v2}
+    # flat = {model,query,documents,top_n}（内网 /v1/rerank）；dashscope = {model,input,parameters}
+    body-style: ${RAG_RERANK_BODY_STYLE:dashscope}
     # 精排后保留的候选条数
     top-n: ${RAG_RERANK_TOP_N:100}
     # 送去精排的候选上限（精排最贵，需要封顶）
     max-candidates: ${RAG_RERANK_MAX_CANDIDATES:200}
-    # 单次精排请求的文档条数（DashScope 单请求有上限）
-    batch-size: ${RAG_RERANK_BATCH_SIZE:50}
-    timeout-ms: ${RAG_RERANK_TIMEOUT_MS:3000}
+    # 单次精排请求的文档条数
+    batch-size: ${RAG_RERANK_BATCH_SIZE:20}
+    timeout-ms: ${RAG_RERANK_TIMEOUT_MS:5000}
+    # 5xx/429/超时的重试次数
+    retries: ${RAG_RERANK_RETRIES:2}
   # 查询扩展：口语化问题召回不足时，让模型改写查询，只补 BM25 召回
   query-expansion:
     enabled: ${RAG_QUERY_EXPANSION_ENABLED:false}
@@ -443,7 +472,7 @@ agent:
         description: "中央调度，任务分解与分配"
         enabled: true
         temperature: 0.3
-        skill-names: ""
+        skill-names: "*"
       knowledge:
         name: "知识Agent"
         description: "知识检索与增强生成 (RAG)"
@@ -486,6 +515,10 @@ agent:
     parallel-max-agents: ${AGENT_ORCHESTRATION_MAX_AGENTS:6}
     # 单个 worker 的超时时间（秒），超时按失败计入汇总
     parallel-worker-timeout-seconds: ${AGENT_ORCHESTRATION_WORKER_TIMEOUT:300}
+    # 单个 worker 回传给 orchestrator 的输出上限（字符），超出会截断并标注
+    worker-output-max-chars: ${AGENT_ORCHESTRATION_WORKER_OUTPUT_MAX:12000}
+    # worker 执行期间的心跳间隔（秒），避免主 SSE 流触发 idle timeout
+    dispatch-heartbeat-seconds: ${AGENT_ORCHESTRATION_HEARTBEAT:10}
     # 是否启用"并行 + 汇总"（关闭后并行请求直接拼接各 Agent 输出）
     summary-enabled: ${AGENT_ORCHESTRATION_SUMMARY:true}
     # 汇总输入：单个 Agent 结论上限 / 全部结论总上限（字符）

@@ -249,6 +249,14 @@ SSE 事件名：`map`。`data` 即命令对象：
 - 地球窗口内不再有 3D/2D 按钮；顶栏显示“3D 地球/2D 地图”状态。滚轮放大到 3D 高度 ≤ `autoSwitch.to2dHeight` 自动切 2D；在 2D 滚轮缩小到层级 ≤ `autoSwitch.to3dZoom` 自动切回 3D。程序化取景（`fit`/`flyTo`）不会触发自动切换。
 - 地球窗口会显示“已连接对话/独立窗口”状态；`/earth/index.html` 也可以不带聊天页单独打开查看底图。
 
+## 7.1 动态标绘配置与新形状
+
+- 管理控制台 `#/admin/plot`（左侧“数字地球”）可编辑样式、8 种形状（点/线/面/圆/椭圆/扇形/圆柱/圆锥）、图标库和原始 JSON。
+- 配置保存在服务端外部 `plot-config/plot-styles.json`（`PLOT_CONFIG_DIR` 可改），首次读取回退 jar 内 `static/earth/plot-styles.json`；保存使用 `version` 乐观锁，冲突返回 409。
+- 保存后配置页通过 `BroadcastChannel('agentchat-plot-config-v1')` 通知地球窗口热重载，无需重启 Java 或重新构建前端。
+- 协议为 `agentchat.plot/v2`；圆/椭圆/扇形/圆柱/圆锥及带孔面的字段与校验见 [plot-protocol.md](plot-protocol.md)。
+- 后端只校验几何与尺寸，颜色/图标/线宽/虚线/图例仍由 `plot-styles.json` 决定；运行时可先调 `map_styles` 获取当前可用样式和形状。
+
 ## 8. 排障
 
 | 现象 | 排查 |

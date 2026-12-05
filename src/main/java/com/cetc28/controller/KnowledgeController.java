@@ -3,6 +3,7 @@ package com.cetc28.controller;
 import com.cetc28.identity.KnowledgeScopeService;
 import com.cetc28.rag.KnowledgeBaseService;
 import com.cetc28.rag.KnowledgeEditService;
+import com.cetc28.rag.KnowledgeIngestService;
 import com.cetc28.rag.KnowledgeRetriever;
 import com.cetc28.rag.KnowledgeStorage;
 import com.cetc28.rag.RagProperties;
@@ -56,6 +57,9 @@ public class KnowledgeController {
     @Autowired
     private KnowledgeScopeService knowledgeScopeService;
 
+    @Autowired
+    private KnowledgeIngestService ingestService;
+
     @PostMapping("/upload")
     public Map<String, Object> uploadFile(@RequestParam("file") MultipartFile file,
                                           @RequestParam(required = false) String domain,
@@ -66,12 +70,52 @@ public class KnowledgeController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "无权向知识域「" + target + "」上传文档");
         }
-        KnowledgeBaseService.UploadResult result = knowledgeBaseService.uploadFile(file, null, null, domain);
         Map<String, Object> resp = new LinkedHashMap<>();
+        if (ingestService.enabled()) {
+            // 异步入库：上传立即返回，解析/切块/向量化在后台队列里按序执行（对低算力 embedding 友好）
+            KnowledgeIngestService.SubmitResult submitted = ingestService.submit(file, null, target);
+            resp.put("success", submitted.accepted());
+            resp.put("message", submitted.message());
+            resp.put("chunkCount", 0);
+            resp.put("domain", target);
+            resp.put("async", true);
+            resp.put("status", submitted.accepted() ? KnowledgeBaseService.STATUS_PROCESSING : KnowledgeBaseService.STATUS_FAILED);
+            resp.put("filename", submitted.filename());
+            return resp;
+        }
+        KnowledgeBaseService.UploadResult result = knowledgeBaseService.uploadFile(file, null, null, domain);
         resp.put("success", result.success());
         resp.put("message", result.message());
         resp.put("chunkCount", result.chunkCount());
         resp.put("domain", target);
+        resp.put("async", false);
+        resp.put("status", result.success() ? KnowledgeBaseService.STATUS_READY : KnowledgeBaseService.STATUS_FAILED);
+        return resp;
+    }
+
+    /** 入库队列状态（前端用来展示"有文件正在处理"）。 */
+    @GetMapping("/ingest")
+    public KnowledgeIngestService.Snapshot ingestStatus() {
+        return ingestService.snapshot();
+    }
+
+    /** 用已保存的原文重新入库（失败重试 / 调整切片参数后重跑）。 */
+    @PostMapping("/files/{filename:.+}/retry")
+    public Map<String, Object> retryFile(@PathVariable String filename, HttpServletRequest http) {
+        KnowledgeBaseService.FileMeta meta = knowledgeBaseService.fileMetaOrNull(filename);
+        if (meta == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "文件不存在");
+        }
+        KnowledgeScopeService.Scope scope = knowledgeScopeService.scopeFor(UserContext.from(http));
+        if (!scope.admin() && !scope.domains().contains(meta.effectiveDomain())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "无权操作该文件");
+        }
+        KnowledgeIngestService.SubmitResult submitted = ingestService.retry(filename);
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", submitted.accepted());
+        resp.put("message", submitted.message());
+        resp.put("filename", submitted.filename());
+        resp.put("status", submitted.accepted() ? KnowledgeBaseService.STATUS_PROCESSING : KnowledgeBaseService.STATUS_FAILED);
         return resp;
     }
 
@@ -323,7 +367,16 @@ public class KnowledgeController {
                 props.getMilvus().getIndex().getType(),
                 props.getMilvus().getIndex().getEfSearch(),
                 props.getRerank().getTopN(),
-                props.getRerank().getMaxCandidates());
+                props.getRerank().getMaxCandidates(),
+                props.getIngest().isAsync(),
+                props.getIngest().getQueueCapacity(),
+                props.getEmbed().getBatchSize(),
+                props.getEmbed().getMaxTokensPerRequest(),
+                props.getEmbed().getMaxConcurrent(),
+                props.getEmbed().getReadTimeoutMs(),
+                props.getRerank().getModel(),
+                props.getRerank().getBodyStyle(),
+                !props.getRerank().getBaseUrl().isBlank());
     }
 
     @PostMapping("/chunk/update")
@@ -390,6 +443,11 @@ public class KnowledgeController {
                                     int denseCandidateLimit, int bm25CandidateLimit,
                                     int maxPerDoc, int maxPerHeading, boolean dedupe,
                                     String similarityFilter, String denseMode, String indexType,
-                                    int efSearch, int rerankTopN, int rerankMaxCandidates) {
+                                    int efSearch, int rerankTopN, int rerankMaxCandidates,
+                                    boolean ingestAsync, int ingestQueueCapacity,
+                                    int embedBatchSize, int embedMaxTokensPerRequest,
+                                    int embedConcurrency, int embedReadTimeoutMs,
+                                    String rerankModel, String rerankBodyStyle,
+                                    boolean rerankConfigured) {
     }
 }

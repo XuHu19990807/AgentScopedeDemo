@@ -39,6 +39,10 @@ public class KnowledgeBaseService {
 
     public static final String FILE_METADATA_KEY = "knowledge:files";
     public static final String CHUNK_ID_PREFIX = "doc:knowledge:";
+    /** 文件处理状态：已入库 / 排队处理中 / 处理失败。 */
+    public static final String STATUS_READY = "READY";
+    public static final String STATUS_PROCESSING = "PROCESSING";
+    public static final String STATUS_FAILED = "FAILED";
 
     private final DocumentTextExtractor extractor;
     private final DocumentChunker chunker;
@@ -105,23 +109,45 @@ public class KnowledgeBaseService {
 
     public record FileMeta(String filename, long fileSize, String uploadTime, int chunkCount,
                            String handledBy, String docId, double sortOrder, boolean hasOriginal,
-                           int disabledCount, long updatedAt, String domain) {
+                           int disabledCount, long updatedAt, String domain,
+                           String status, int progress, String error) {
         /** 兼容旧调用点（无编辑态字段）。 */
         public FileMeta(String filename, long fileSize, String uploadTime, int chunkCount,
                         String handledBy, String docId) {
-            this(filename, fileSize, uploadTime, chunkCount, handledBy, docId, 0, false, 0, 0, null);
+            this(filename, fileSize, uploadTime, chunkCount, handledBy, docId, 0, false, 0, 0, null,
+                    STATUS_READY, 100, null);
         }
 
         public FileMeta(String filename, long fileSize, String uploadTime, int chunkCount,
                         String handledBy, String docId, double sortOrder, boolean hasOriginal,
                         int disabledCount, long updatedAt) {
             this(filename, fileSize, uploadTime, chunkCount, handledBy, docId, sortOrder, hasOriginal,
-                    disabledCount, updatedAt, null);
+                    disabledCount, updatedAt, null, STATUS_READY, 100, null);
+        }
+
+        public FileMeta(String filename, long fileSize, String uploadTime, int chunkCount,
+                        String handledBy, String docId, double sortOrder, boolean hasOriginal,
+                        int disabledCount, long updatedAt, String domain) {
+            this(filename, fileSize, uploadTime, chunkCount, handledBy, docId, sortOrder, hasOriginal,
+                    disabledCount, updatedAt, domain, STATUS_READY, 100, null);
         }
 
         /** 空域归一到 default，便于筛选与展示。 */
         public String effectiveDomain() {
             return domain == null || domain.isBlank() ? StoredChunk.DEFAULT_DOMAIN : domain.trim();
+        }
+
+        /** 老元数据没有 status 时视为已完成。 */
+        public String effectiveStatus() {
+            return status == null || status.isBlank() ? STATUS_READY : status;
+        }
+
+        public boolean processing() {
+            return STATUS_PROCESSING.equals(effectiveStatus());
+        }
+
+        public boolean failed() {
+            return STATUS_FAILED.equals(effectiveStatus());
         }
 
         public String formattedSize() {
@@ -136,27 +162,36 @@ public class KnowledgeBaseService {
 
         public FileMeta withSortOrder(double order) {
             return new FileMeta(filename, fileSize, uploadTime, chunkCount, handledBy, docId,
-                    order, hasOriginal, disabledCount, updatedAt, domain);
+                    order, hasOriginal, disabledCount, updatedAt, domain, effectiveStatus(), progress, error);
         }
 
         public FileMeta withChunkCount(int count) {
             return new FileMeta(filename, fileSize, uploadTime, count, handledBy, docId,
-                    sortOrder, hasOriginal, disabledCount, System.currentTimeMillis(), domain);
+                    sortOrder, hasOriginal, disabledCount, System.currentTimeMillis(), domain,
+                    effectiveStatus(), progress, error);
         }
 
         public FileMeta withDisabledCount(int count) {
             return new FileMeta(filename, fileSize, uploadTime, chunkCount, handledBy, docId,
-                    sortOrder, hasOriginal, count, System.currentTimeMillis(), domain);
+                    sortOrder, hasOriginal, count, System.currentTimeMillis(), domain,
+                    effectiveStatus(), progress, error);
         }
 
         public FileMeta withOriginal(boolean original) {
             return new FileMeta(filename, fileSize, uploadTime, chunkCount, handledBy, docId,
-                    sortOrder, original, disabledCount, updatedAt, domain);
+                    sortOrder, original, disabledCount, updatedAt, domain, effectiveStatus(), progress, error);
         }
 
         public FileMeta withDomain(String newDomain) {
             return new FileMeta(filename, fileSize, uploadTime, chunkCount, handledBy, docId,
-                    sortOrder, hasOriginal, disabledCount, updatedAt, newDomain);
+                    sortOrder, hasOriginal, disabledCount, updatedAt, newDomain,
+                    effectiveStatus(), progress, error);
+        }
+
+        public FileMeta withStatus(String newStatus, int newProgress, String newError) {
+            return new FileMeta(filename, fileSize, uploadTime, chunkCount, handledBy, docId,
+                    sortOrder, hasOriginal, disabledCount, System.currentTimeMillis(), domain,
+                    newStatus, newProgress, newError);
         }
     }
 
@@ -185,118 +220,197 @@ public class KnowledgeBaseService {
     }
 
     /**
+     * 解析 + 切块后的中间结果。同步上传与异步入库共用，避免两套解析逻辑。
+     *
+     * @param original 文件原始字节（用于原文留存与失败重试）
+     */
+    public record PreparedUpload(String filename, String ext, String docId, String domain,
+                                 byte[] original, long fileSize, List<StoredChunk> chunks,
+                                 List<String> embedTexts, int skipped) {
+    }
+
+    /**
+     * 解析文件并切块，不做向量化（快速失败：格式/空文件/embedding 未启用）。
+     *
+     * @throws IllegalArgumentException 用户可修复的问题（格式不支持、文件为空、embedding 未启用等）
+     */
+    public PreparedUpload prepare(MultipartFile file, Map<String, String> extraMetadata,
+                                  String filenameOverride, String domain) {
+        if (file == null || file.isEmpty()) throw new IllegalArgumentException("文件为空");
+        String filename = filenameOverride != null && !filenameOverride.isBlank()
+                ? filenameOverride : file.getOriginalFilename();
+        if (filename == null || filename.isBlank()) throw new IllegalArgumentException("文件名为空");
+        String ext = DocumentTextExtractor.extensionOf(filename);
+        if (!extractor.supports(ext)) throw new IllegalArgumentException(extractor.unsupportedMessage());
+        if (!embeddingService.isEnabled()) {
+            throw new IllegalArgumentException("embedding 未启用，无法写入 Milvus 向量库（检查 agentscope.embedding 配置）");
+        }
+        String docId = docIdOf(filename);
+        String domainKey = normalizeDomain(domain, extraMetadata);
+        String text;
+        try {
+            text = extractor.extract(file, ext);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("解析失败：" + e.getMessage());
+        }
+        if (text == null || text.isBlank()) throw new IllegalArgumentException("未能从文件中提取到文本内容");
+        List<DocumentChunker.ParentChunk> chunks = chunker.chunkWithParents(
+                text,
+                props.getChunk().getTargetChars(),
+                props.getChunk().getOverlapChars(),
+                props.getChunk().getMaxChunksPerFile(),
+                props.getChunk().getParentMaxChars(),
+                props.getChunk().getMaxChars());
+        List<StoredChunk> stored = new ArrayList<>();
+        List<String> embedTexts = new ArrayList<>();
+        int skipped = 0;
+        for (DocumentChunker.ParentChunk parentChunk : chunks) {
+            DocumentChunker.Chunk chunk = parentChunk.chunk();
+            String content = chunk.content();
+            if (content == null || content.isBlank()) continue;
+            boolean headingOnly = chunk.headingPath() != null && content.trim().equals(chunk.headingPath().trim());
+            if (!headingOnly && content.trim().length() < Math.max(2, props.getChunk().getMinChars())) {
+                skipped++;
+                continue;
+            }
+            int index = stored.size();
+            StoredChunk storedChunk = new StoredChunk(
+                    chunkKey(docId, index),
+                    docId,
+                    index,
+                    content,
+                    parentChunk.parentText(),
+                    filename,
+                    chunk.headingPath(),
+                    chunk.lineStart(),
+                    chunk.lineEnd(),
+                    chunk.contentHash(),
+                    domainKey);
+            stored.add(storedChunk);
+            embedTexts.add(storedChunk.embeddingText());
+        }
+        if (stored.isEmpty()) throw new IllegalArgumentException("文件切分后没有可索引的内容");
+        byte[] original;
+        try {
+            original = file.getBytes();
+        } catch (Exception e) {
+            original = new byte[0];
+        }
+        return new PreparedUpload(filename, ext, docId, domainKey, original, file.getSize(), stored,
+                embedTexts, skipped);
+    }
+
+    /**
+     * 分块向量化并写入双集合（不做解析）。
+     *
+     * @param progress 可选进度回调（已完成条数、总条数）
+     * @throws IllegalStateException 全部块向量化失败 / 写入失败
+     */
+    public UploadResult indexPrepared(PreparedUpload prepared, java.util.function.BiConsumer<Integer, Integer> progress) {
+        List<float[]> vectors = embeddingService.embedTexts(prepared.embedTexts(), (done, total) -> {
+            if (progress != null) progress.accept(done, total);
+        });
+        List<StoredChunk> toWrite = new ArrayList<>(prepared.chunks().size());
+        List<float[]> vectorToWrite = new ArrayList<>(prepared.chunks().size());
+        for (int i = 0; i < prepared.chunks().size(); i++) {
+            float[] vector = vectors.size() > i ? vectors.get(i) : null;
+            if (vector == null || vector.length == 0) continue;
+            toWrite.add(prepared.chunks().get(i));
+            vectorToWrite.add(vector);
+        }
+        if (toWrite.isEmpty()) {
+            throw new IllegalStateException("全部文本块向量化失败：" + embeddingService.getLastError());
+        }
+        String docId = prepared.docId();
+        // 幂等：同名文件先删旧块，避免重复行；旧墓碑也一并清理（序号已重置）
+        store.deleteDoc(docId);
+        chunkState.removeByDoc(docId);
+        store.upsert(toWrite, vectorToWrite);
+        if (prepared.original().length > 0) {
+            storage.save(docId, prepared.ext(), prepared.original());
+        }
+        FileMeta existing = fileMetaOrNull(prepared.filename());
+        double sortOrder = existing != null && existing.sortOrder() > 0
+                ? existing.sortOrder() : System.currentTimeMillis();
+        FileMeta meta = new FileMeta(prepared.filename(), prepared.fileSize(),
+                Instant.now().toString(), toWrite.size(),
+                capabilityChecker == null ? null : capabilityChecker.findCapableProcessor(prepared.filename()).orElse(null),
+                docId, sortOrder, true, 0, System.currentTimeMillis(), prepared.domain(),
+                STATUS_READY, 100, null);
+        saveMetadata(meta);
+        String message = "上传成功：解析 " + toWrite.size() + " 个块"
+                + (prepared.skipped() > 0 ? "（跳过 " + prepared.skipped() + " 个过短片段）" : "")
+                + (toWrite.size() < prepared.chunks().size()
+                ? "，其中 " + (prepared.chunks().size() - toWrite.size()) + " 个块向量化失败已跳过" : "");
+        log.info("知识库文件入库：{} → {} 个块（docId={}）", prepared.filename(), toWrite.size(), docId);
+        return new UploadResult(true, message, toWrite.size());
+    }
+
+    /**
      * @param domain 知识域；为空时取 extraMetadata 的 domain，再缺省为 {@code default}
      */
     public UploadResult uploadFile(MultipartFile file, Map<String, String> extraMetadata,
                                    String filenameOverride, String domain) {
-        if (file == null || file.isEmpty()) return new UploadResult(false, "文件为空", 0);
-        String filename = filenameOverride != null && !filenameOverride.isBlank()
-                ? filenameOverride : file.getOriginalFilename();
-        if (filename == null || filename.isBlank()) return new UploadResult(false, "文件名为空", 0);
-        String ext = DocumentTextExtractor.extensionOf(filename);
-        if (!extractor.supports(ext)) {
-            return new UploadResult(false, extractor.unsupportedMessage(), 0);
-        }
-        if (!embeddingService.isEnabled()) {
-            return new UploadResult(false, "embedding 未启用，无法写入 Milvus 向量库（检查 agentscope.embedding 配置）", 0);
-        }
-        String docId = docIdOf(filename);
-        String domainKey = normalizeDomain(domain, extraMetadata);
         try {
-            String text = extractor.extract(file, ext);
-            if (text == null || text.isBlank()) {
-                return new UploadResult(false, "未能从文件中提取到文本内容", 0);
-            }
-            List<DocumentChunker.ParentChunk> chunks = chunker.chunkWithParents(
-                    text,
-                    props.getChunk().getTargetChars(),
-                    props.getChunk().getOverlapChars(),
-                    props.getChunk().getMaxChunksPerFile(),
-                    props.getChunk().getParentMaxChars(),
-                    props.getChunk().getMaxChars());
-            List<StoredChunk> stored = new ArrayList<>();
-            List<String> embedTexts = new ArrayList<>();
-            int skipped = 0;
-            for (DocumentChunker.ParentChunk parentChunk : chunks) {
-                DocumentChunker.Chunk chunk = parentChunk.chunk();
-                String content = chunk.content();
-                if (content == null || content.isBlank()) continue;
-                boolean headingOnly = chunk.headingPath() != null && content.trim().equals(chunk.headingPath().trim());
-                if (!headingOnly && content.trim().length() < Math.max(2, props.getChunk().getMinChars())) {
-                    skipped++;
-                    continue;
-                }
-                int index = stored.size();
-                StoredChunk storedChunk = new StoredChunk(
-                        chunkKey(docId, index),
-                        docId,
-                        index,
-                        content,
-                        parentChunk.parentText(),
-                        filename,
-                        chunk.headingPath(),
-                        chunk.lineStart(),
-                        chunk.lineEnd(),
-                        chunk.contentHash(),
-                        domainKey);
-                stored.add(storedChunk);
-                embedTexts.add(storedChunk.embeddingText());
-            }
-            if (stored.isEmpty()) {
-                return new UploadResult(false, "文件切分后没有可索引的内容", 0);
-            }
-            List<float[]> vectors = embedWithRetry(embedTexts);
-            List<StoredChunk> toWrite = new ArrayList<>(stored.size());
-            List<float[]> vectorToWrite = new ArrayList<>(stored.size());
-            for (int i = 0; i < stored.size(); i++) {
-                float[] vector = vectors.size() > i ? vectors.get(i) : null;
-                if (vector == null || vector.length == 0) continue;
-                toWrite.add(stored.get(i));
-                vectorToWrite.add(vector);
-            }
-            if (toWrite.isEmpty()) {
-                return new UploadResult(false, "全部文本块向量化失败：" + embeddingService.getLastError(), 0);
-            }
-            // 幂等：同名文件先删旧块，避免重复行；旧墓碑也一并清理（序号已重置）
-            store.deleteDoc(docId);
-            chunkState.removeByDoc(docId);
-            store.upsert(toWrite, vectorToWrite);
-            storage.save(docId, ext, file.getBytes());
-            FileMeta existing = fileMetaOrNull(filename);
-            double sortOrder = existing != null && existing.sortOrder() > 0
-                    ? existing.sortOrder() : System.currentTimeMillis();
-            FileMeta meta = new FileMeta(filename, file.getSize(), Instant.now().toString(), toWrite.size(),
-                    capabilityChecker == null ? null : capabilityChecker.findCapableProcessor(filename).orElse(null),
-                    docId, sortOrder, true, 0, System.currentTimeMillis(), domainKey);
-            saveMetadata(meta);
-            String message = "上传成功：解析 " + toWrite.size() + " 个块"
-                    + (skipped > 0 ? "（跳过 " + skipped + " 个过短片段）" : "")
-                    + (toWrite.size() < stored.size() ? "，其中 " + (stored.size() - toWrite.size()) + " 个块向量化失败已跳过" : "");
-            log.info("知识库文件入库：{} → {} 个块（docId={}）", filename, toWrite.size(), docId);
-            return new UploadResult(true, message, toWrite.size());
+            PreparedUpload prepared = prepare(file, extraMetadata, filenameOverride, domain);
+            return indexPrepared(prepared, null);
+        } catch (IllegalArgumentException e) {
+            return new UploadResult(false, e.getMessage(), 0);
         } catch (Exception e) {
-            log.error("知识库文件入库失败：{}", filename, e);
+            log.error("知识库文件入库失败：{}", filenameOf(file, filenameOverride), e);
             return new UploadResult(false, "入库失败：" + e.getMessage(), 0);
         }
     }
 
-    private List<float[]> embedWithRetry(List<String> texts) {
-        List<float[]> vectors = new ArrayList<>(embeddingService.embedBatch(texts));
-        int retries = Math.max(0, props.getEmbed().getRetries());
-        for (int round = 0; round < retries; round++) {
-            List<Integer> missing = new ArrayList<>();
-            for (int i = 0; i < texts.size(); i++) {
-                float[] vector = i < vectors.size() ? vectors.get(i) : null;
-                if (vector == null || vector.length == 0) missing.add(i);
-            }
-            if (missing.isEmpty()) break;
-            log.info("有 {} 个块向量化失败，第 {} 次重试", missing.size(), round + 1);
-            for (int index : missing) {
-                float[] vector = embeddingService.embed(texts.get(index));
-                if (vector != null && vector.length > 0 && index < vectors.size()) vectors.set(index, vector);
-            }
-        }
-        return vectors;
+    private static String filenameOf(MultipartFile file, String override) {
+        if (override != null && !override.isBlank()) return override;
+        return file == null ? "?" : String.valueOf(file.getOriginalFilename());
+    }
+
+    // ========== 异步入库状态 ==========
+
+    /** 标记文件进入处理队列（保留已有排序与原文标记）。 */
+    public void markProcessing(String filename, long fileSize, String domain) {
+        String docId = docIdOf(filename);
+        String domainKey = normalizeDomain(domain);
+        FileMeta existing = fileMetaOrNull(filename);
+        double sortOrder = existing != null && existing.sortOrder() > 0
+                ? existing.sortOrder() : System.currentTimeMillis();
+        FileMeta meta = existing != null
+                ? new FileMeta(filename, fileSize > 0 ? fileSize : existing.fileSize(),
+                existing.uploadTime(), existing.chunkCount(), existing.handledBy(), docId,
+                sortOrder, existing.hasOriginal(), existing.disabledCount(),
+                System.currentTimeMillis(), domainKey, STATUS_PROCESSING, 0, null)
+                : new FileMeta(filename, fileSize, Instant.now().toString(), 0, null, docId,
+                sortOrder, false, 0, System.currentTimeMillis(), domainKey,
+                STATUS_PROCESSING, 0, null);
+        saveMetadata(meta);
+    }
+
+    /** 更新进度（0~100）；只对仍在处理中的文件生效，避免覆盖已完成状态。 */
+    public void markProgress(String filename, int progress) {
+        if (filename == null) return;
+        FileMeta meta = fileMetaOrNull(filename);
+        if (meta == null || !meta.processing()) return;
+        int percent = Math.max(0, Math.min(99, progress));
+        saveMetadata(meta.withStatus(STATUS_PROCESSING, percent, null));
+    }
+
+    /** 标记处理完成。 */
+    public void markFinished(String filename, int chunkCount) {
+        if (filename == null) return;
+        FileMeta meta = fileMetaOrNull(filename);
+        if (meta == null) return;
+        saveMetadata(meta.withChunkCount(chunkCount).withStatus(STATUS_READY, 100, null));
+    }
+
+    /** 标记处理失败，保留失败原因供前端展示与重试。 */
+    public void markFailed(String filename, String error) {
+        if (filename == null) return;
+        FileMeta meta = fileMetaOrNull(filename);
+        if (meta == null) return;
+        String reason = error == null ? "处理失败" : (error.length() > 300 ? error.substring(0, 300) : error);
+        saveMetadata(meta.withStatus(STATUS_FAILED, meta.progress(), reason));
     }
 
     // ========== 文件清单 ==========

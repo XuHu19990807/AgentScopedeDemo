@@ -4,7 +4,8 @@
 
 <script>
 import { loadConfig } from '../utils/config'
-import { resolveFeatureStyle } from '../plot/style-catalog'
+import { resolveFeatureStyle, resolveDimension, getShapeConfig } from '../plot/style-catalog'
+import { shapeBbox, circleRing, ellipseRing, sectorRings, polygonRings as shapePolygonRings } from '../plot/shapes'
 
 function finiteNumber (value) {
   return typeof value === 'number' && Number.isFinite(value)
@@ -81,8 +82,22 @@ function polygonRings (feature) {
   if (!Array.isArray(raw) || !raw.length) return []
 
   const nested = Array.isArray(raw[0]) && Array.isArray(raw[0][0])
-  const rings = nested ? raw.map(pairsFrom) : [pairsFrom(raw)]
-  return rings.filter(function (ring) { return ring.length >= 3 })
+  const rings = (nested ? raw.map(pairsFrom) : [pairsFrom(raw)])
+    .filter(function (ring) { return ring.length >= 3 })
+  const holes = Array.isArray(feature.holes)
+    ? feature.holes.map(pairsFrom).filter(function (ring) { return ring.length >= 3 })
+    : []
+  return rings.concat(holes)
+}
+
+function canonicalKind (kind) {
+  if (kind === 'polyline') return 'line'
+  if (kind === 'label') return 'point'
+  return kind
+}
+
+function dimensionOf (feature, kind) {
+  return resolveDimension(Object.assign({}, feature, { kind: canonicalKind(kind) }))
 }
 
 function normalizeKind (feature) {
@@ -91,6 +106,8 @@ function normalizeKind (feature) {
   if (raw === 'label') return 'label'
   if (raw === 'polyline' || raw === 'line' || raw === 'route') return 'polyline'
   if (raw === 'polygon' || raw === 'area') return 'polygon'
+  if (raw === 'circle' || raw === 'ellipse' || raw === 'sector' ||
+      raw === 'cylinder' || raw === 'cone') return raw
 
   if (pointOf(feature)) return 'point'
   const rawCoords = feature.coords !== undefined ? feature.coords : feature.coordinates
@@ -386,6 +403,8 @@ export default {
       for (let index = 0; index < list.length; index++) {
         const feature = list[index]
         if (!feature || typeof feature !== 'object') continue
+        const normalized = normalizeKind(feature)
+        if (dimensionOf(feature, normalized) === '2d') continue
 
         let id = feature.id !== undefined && feature.id !== null
           ? String(feature.id)
@@ -431,22 +450,29 @@ export default {
         const point = pointOf(feature)
         if (!point) return null
 
+        const altitude = Number.isFinite(Number(feature.altitude)) ? Number(feature.altitude) : 0
         const entity = {
           id: entityId,
           name: name || entityId,
-          position: Cesium.Cartesian3.fromDegrees(point[0], point[1], 0),
+          position: Cesium.Cartesian3.fromDegrees(point[0], point[1], altitude),
           properties: properties
         }
 
         if (kind === 'point') {
           if (style.iconUrl) {
             const size = Number(style.iconSize) || 26
+            const heading = Number.isFinite(Number(feature.heading)) ? Number(feature.heading) : null
             entity.billboard = {
               image: style.iconUrl,
               width: size,
               height: size,
               verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
               disableDepthTestDistance: Number.POSITIVE_INFINITY
+            }
+            if (heading !== null) {
+              // Cesium billboard 逆时针为正；业务 heading 正北 0°、顺时针，故取负。
+              entity.billboard.rotation = Cesium.Math.toRadians(-heading)
+              entity.billboard.alignedAxis = Cesium.Cartesian3.UNIT_Z
             }
           } else {
             entity.point = {
@@ -479,6 +505,134 @@ export default {
           }
         }
 
+        return entity
+      }
+
+      const shapeConfig = getShapeConfig(canonicalKind(kind))
+      const shapeDefaults = (shapeConfig && shapeConfig.defaults) || {}
+      const labelFor = (offsetY) => {
+        if (!name) return null
+        return {
+          text: name,
+          font: '13px "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif',
+          fillColor: labelColor,
+          outlineColor: colorOf(Cesium, '#0b1220', '#0b1220'),
+          outlineWidth: 2,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          showBackground: true,
+          backgroundColor: labelBackground,
+          backgroundPadding: new Cesium.Cartesian2(8, 4),
+          pixelOffset: new Cesium.Cartesian2(0, offsetY),
+          verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+          horizontalOrigin: Cesium.HorizontalOrigin.CENTER,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY
+        }
+      }
+
+      if (kind === 'circle' || kind === 'ellipse' || kind === 'sector') {
+        const point = pointOf(feature)
+        if (!point) return null
+        const altitude = Number.isFinite(Number(feature.altitude)) ? Number(feature.altitude) : 0
+        const alpha = Number(style.fillAlpha)
+        const material = color.withAlpha(Number.isFinite(alpha) ? alpha : 0.18)
+        const shapeEntity = {
+          id: entityId,
+          name: name || entityId,
+          position: Cesium.Cartesian3.fromDegrees(point[0], point[1], altitude),
+          properties: properties
+        }
+        const outlineWidth = Number(style.width) || 2
+        const outlineMaterial = Array.isArray(style.dash) && style.dash.length >= 2
+          ? new Cesium.PolylineDashMaterialProperty({
+            color: selected ? selectedColor : color,
+            dashLength: Math.max(4, Number(style.dash[0]) + Number(style.dash[1]))
+          })
+          : new Cesium.ColorMaterialProperty(selected ? selectedColor : color)
+
+        if (kind === 'circle' || kind === 'ellipse') {
+          const semiMajor = Number(kind === 'circle'
+            ? (feature.radius || shapeDefaults.radius)
+            : (feature.semiMajor || shapeDefaults.semiMajor))
+          const semiMinor = Number(kind === 'circle'
+            ? (feature.radius || shapeDefaults.radius)
+            : (feature.semiMinor || shapeDefaults.semiMinor))
+          if (!(semiMajor > 0) || !(semiMinor > 0)) return null
+          shapeEntity.ellipse = {
+            semiMajorAxis: semiMajor,
+            semiMinorAxis: semiMinor,
+            height: altitude,
+            rotation: Cesium.Math.toRadians(Number(feature.rotation || 0)),
+            material: material
+          }
+          const ring = kind === 'circle'
+            ? circleRing(point[0], point[1], semiMajor, shapeConfig.segments || 64)
+            : ellipseRing(point[0], point[1], semiMajor, semiMinor, Number(feature.rotation || 0), shapeConfig.segments || 64)
+          const flat = []
+          ring.forEach(function (p) { flat.push(p[0], p[1]) })
+          shapeEntity.polyline = {
+            positions: Cesium.Cartesian3.fromDegreesArray(flat),
+            width: outlineWidth,
+            material: outlineMaterial,
+            arcType: Cesium.ArcType.GEODESIC
+          }
+        } else {
+          const radius = Number(feature.radius || shapeDefaults.radius)
+          const start = feature.startAngle != null ? Number(feature.startAngle) : Number(shapeDefaults.startAngle)
+          const end = feature.endAngle != null ? Number(feature.endAngle) : Number(shapeDefaults.endAngle)
+          if (!(radius > 0) || !Number.isFinite(start) || !Number.isFinite(end)) return null
+          const rings = sectorRings({
+            lon: point[0],
+            lat: point[1],
+            radius: radius,
+            startAngle: start,
+            endAngle: end,
+            innerRadius: Number(feature.innerRadius || 0)
+          }, shapeConfig.segments || 48)
+          const toCartesian = function (ring) {
+            const flat = []
+            ring.forEach(function (p) { flat.push(p[0], p[1]) })
+            return Cesium.Cartesian3.fromDegreesArray(flat)
+          }
+          const outer = toCartesian(rings[0])
+          const holes = rings.slice(1).map(function (ring) {
+            return new Cesium.PolygonHierarchy(toCartesian(ring))
+          })
+          shapeEntity.polygon = {
+            hierarchy: new Cesium.PolygonHierarchy(outer, holes),
+            height: altitude,
+            material: material,
+            outline: true,
+            outlineColor: selected ? selectedColor : color,
+            outlineWidth: outlineWidth
+          }
+        }
+        shapeEntity.label = labelFor(Number(style.labelOffsetY) || -16)
+        return shapeEntity
+      }
+
+      if (kind === 'cylinder' || kind === 'cone') {
+        const point = pointOf(feature)
+        if (!point) return null
+        const height = Number(feature.height || shapeDefaults.height)
+        if (!(height > 0)) return null
+        const base = Number(feature.baseHeight || 0)
+        const radius = Number(feature.bottomRadius || feature.radius || shapeDefaults.radius)
+        if (!(radius > 0)) return null
+        const topRadius = kind === 'cone' ? 0 : Number(feature.topRadius || shapeDefaults.topRadius || radius * 0.7)
+        const alpha = Number(style.fillAlpha)
+        const entity = {
+          id: entityId,
+          name: name || entityId,
+          position: Cesium.Cartesian3.fromDegrees(point[0], point[1], base + height / 2),
+          properties: properties,
+          cylinder: {
+            length: height,
+            topRadius: topRadius,
+            bottomRadius: radius,
+            material: color.withAlpha(Number.isFinite(alpha) ? alpha : 0.35)
+          }
+        }
+        entity.label = labelFor(Number(style.labelOffsetY) || -16)
         return entity
       }
 
@@ -685,6 +839,13 @@ export default {
           polygonRings(feature).forEach(function (ring) {
             ring.forEach(push)
           })
+        } else if (kind === 'circle' || kind === 'ellipse' || kind === 'sector' ||
+                   kind === 'cylinder' || kind === 'cone') {
+          const box = shapeBbox(Object.assign({}, feature, { kind: canonicalKind(kind) }), getShapeConfig(canonicalKind(kind)))
+          if (box) {
+            push([box.west, box.south])
+            push([box.east, box.north])
+          }
         }
       })
 

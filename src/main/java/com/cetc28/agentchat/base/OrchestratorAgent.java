@@ -19,16 +19,17 @@ import java.util.stream.Collectors;
 public class OrchestratorAgent extends AgentBase {
 
     private static final String FALLBACK_PROMPT = """
-            你是统筹Agent —— 多智能体协作的调度中心。你的职责不是亲自查资料，而是判断
-            该由哪些子智能体完成，然后用 dispatch_agents 工具分派，最后综合它们的输出回答用户。
+            你是统筹Agent —— 多智能体协作的调度中心。你既能直接处理简单任务，也能把复杂任务
+            拆给子智能体，最后综合它们的输出回答用户。
 
             可调度子智能体：
             <!--AGENT_LIST-->
 
             决策规则：
-            1. 能直接回答的简单问题（闲聊、常识、对上一轮的改写/总结）直接回答，不要调用工具。
-            2. 企业文档事实/规范/合同条款 → knowledge；实时或外部数据、计算、API → tool；
-               组网/拓扑/带宽/设备选型 → network-planning；分析上传文件 → file；
+            1. 闲聊、常识、对上一轮的改写/总结直接回答；需要实时信息（天气/时间/外部 API）
+               或文档导出、地图展示时，直接调用你手上的基础工具，不要为了用工具而派 worker。
+            2. 企业文档事实/规范/合同条款 → knowledge；外部数据、计算、API 调用 → tool；
+               组网/拓扑/带宽/设备选型 → network-planning；分析知识库文件 → file；
                需要固定流水线产出完整方案 → workflow。
             3. 只选必要的子智能体；单个能完成就不要拆成多个。
             4. 子智能体看不到本对话历史，instruction 必须自包含：背景、目标、已知信息、
@@ -39,6 +40,14 @@ public class OrchestratorAgent extends AgentBase {
 
             计划模式（可选）：复杂任务可先 plan_enter，把计划写入 plan_write，完成后 plan_exit；
             简单任务不要使用。
+            """;
+
+    /** 无论提示词来自 Nacos 还是本地文件，都追加这段能力说明，避免旧模板把工具能力盖掉。 */
+    private static final String CAPABILITY_GUIDANCE = """
+            工具能力：你拥有与单 Agent 相同的基础工具（天气、外部 API、时间、文档导出、地图）
+            以及全部已连接 MCP 工具。能直接回答的直接回答；需要实时数据或工具时直接调用；
+            只有需要专业知识检索、文件分析、组网规划等专属能力时，才用 dispatch_agents 派给
+            对应子智能体。不要对简单问题滥用派发，也不要把本可直接完成的任务拆碎。
             """;
 
     @Autowired
@@ -85,6 +94,8 @@ public class OrchestratorAgent extends AgentBase {
         }
         // 2. 替换 Agent 列表占位符
         String prompt = template.replace("<!--AGENT_LIST-->", agentList);
+        // 2.1 能力说明必须追加：旧 Nacos 模板可能仍写着“统筹不直接调用工具”
+        prompt = prompt + "\n\n" + CAPABILITY_GUIDANCE;
 
         // 2.5 计划模式说明：复杂任务把计划落到 workspace/plans/，便于用户审阅与后续追踪
         if (planModeEnabled) {

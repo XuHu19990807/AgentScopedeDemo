@@ -6,6 +6,29 @@
 - 默认端口：`8092`
 - 前端：`src/main/resources/static`（原生 ES Module，SSE 事件契约与 v1 完全一致）
 
+## 本次更新（2026-12-05）
+
+本次提交加入了“动态标绘配置页 + 多形状标绘”，并补齐带孔多边形、圆/椭圆/扇形、3D 圆柱/圆锥：
+
+- **动态配置页**：管理控制台新增 `#/admin/plot`（左侧“数字地球”），可配置样式、8 种形状、图标库和原始 JSON。
+- **8 种形状**：`point`、`line`、`polygon`（支持 `holes`）、`circle`、`ellipse`、`sector`、`cylinder`、`cone`。
+- **样式与后端解耦**：后端只下发语义 `style` 和几何/尺寸；颜色、图标、线宽、虚线、图例由 `earth-ui/public/plot-styles.json` 决定。
+- **协议升级**：`MapCommand.protocol = agentchat.plot/v2`；旧 v1 命令继续兼容。
+- **动态工具**：新增 `map_styles`，模型可在标绘前查询当前可用样式、形状和提示词。
+- **配置持久化与热更新**：配置保存到外部 `plot-config/plot-styles.json`；保存后通过 BroadcastChannel 让地球窗口热重载，无需重启 Java、无需重新构建前端。
+- **图标库**：支持上传 PNG/JPG/WebP/SVG，或把图片放到外部 `plot-images/` 后用 `/plot-images/xxx.png` 引用。
+- **3D/2D**：3D 使用 Cesium 原生几何；2D 把圆/椭圆/扇形转 Polygon，圆柱/圆锥按 `shapes.fallback2d` 画底面投影或跳过；带孔面在 3D/2D 均真实挖空。
+- **测试与构建**：`mvn test` 313 个测试通过（2 skipped）；`earth-ui npm run build` 通过。
+
+详细协议、字段和配置说明见 [docs/plot-protocol.md](docs/plot-protocol.md)；地球窗口/部署见 [docs/digital-earth.md](docs/digital-earth.md)。
+
+同一次提交还包含以下同期改动：
+
+- **多 Agent 编排增强**：`DispatchAgentsTool` 改为流式执行 worker，把 `agent_tool`、token 用量、引用实时回传主 SSE；支持会话级模型变体、执行期心跳（避免空闲超时）、worker 输出上限和顺序模式前序结果传递。
+- **编排引用合并**：新增 `CitationCollector`，worker 产生的引用在收尾时合并并补发一次 `sources`，保证正文 `[K#]` 与最终来源一致。
+- **知识库低算力适配**：Embedding 改为按条数/token 双约束分批、并发闸门、可读错误与二分降级；上传改为异步入库队列与进度回写；Rerank 支持内网 flat 请求体/无鉴权；详见 [docs/CHANGELOG-2026-12.md](docs/CHANGELOG-2026-12.md)。
+- **编排附件上下文**：附件文本进入 orchestrator 与 worker 的共享上下文，编排模式不再因附件降级直答。
+
 ## 1. 与 v1 的关键差异
 
 | 主题 | v1 | v2 |
@@ -116,7 +139,7 @@ worker Agent 关闭记忆流水线与工作区上下文，避免每个子任务�
 
 ### 4.4 多智能体编排
 
-`OrchestratorAgent` 的 Toolkit 只注册一个工具 `dispatch_agents`：
+`OrchestratorAgent` 的工具组包含基础工具（天气、外部 API、时间、文档输出、地图）、全部已连接的 MCP 工具，以及编排专用的 `dispatch_agents`。简单问题、基础工具与 MCP 调用由 orchestrator 直接完成；只有需要知识检索、文件分析、组网规划等专属能力时才派给子 Agent：
 
 ```json
 {
@@ -128,9 +151,9 @@ worker Agent 关闭记忆流水线与工作区上下文，避免每个子任务�
 }
 ```
 
-`DispatchAgentsTool` 从 `RuntimeContext` 取出 `userId` / `sessionId` / 共享上下文，按 `agent.orchestration.parallel-max-agents` 并发调用子 Agent 的 `process(instruction, userId, sessionId, sharedContext)`，把各子 Agent 的结果聚合为 JSON 作为工具结果返回，由模型完成最终综合。子 Agent 的流式事件通过 `RunEventSink` 以 `agent_start` / `agent_result` 转发到同一条 SSE。
+`DispatchAgentsTool` 从 `RuntimeContext` 取出 `userId` / `sessionId` / 共享上下文 / 会话模型 / 并行开关 / 引用收集器，按 `agent.orchestration.parallel-max-agents` 并发（或按 `parallel=false` 串行，并把前序结果拼进下一条指令）调用子 Agent 的流式入口 `processStreaming(instruction, userId, sessionId, sharedContext, ...)`，把各子 Agent 的结果聚合为 JSON 作为工具结果返回，由模型完成最终综合。子 Agent 的流式事件通过 `RunEventSink` 合并进同一条 SSE：`agent_start` / `agent_result` / `agent_error`、工具进度 `agent_tool`、心跳 `agent_progress`，`model_usage` 带 `agentId/agentName`。子 Agent 检索到的引用通过 `CitationCollector` 回传，收尾时以 `sources(late=true)` 补发并持久化。
 
-超时或异常时调用 `agent.interrupt(userId, sessionId)`，避免后台继续消耗 token。
+超过 `parallel-max-agents` 的调度会显式报错，不会静默截断；超时或异常时调用 `agent.interrupt(userId, sessionId)`，避免后台继续消耗 token。
 
 ### 4.5 停止与重新生成
 
@@ -382,6 +405,64 @@ chat:
 
 > 注意：Milvus BM25 中文检索依赖 JVM 默认字符集，因此 `pom.xml` 的 surefire 已固定 `-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8`；本地/容器启动应用时同样要带上这两个参数（`EncodingGuard` 会在启动时告警）。
 
+### 4.11 Embedding 压力治理、异步入库与 Rerank 内网适配
+
+低算力内网 embedding（bge-m3 等）最常见的事故是「一次上传把整篇文档的所有块塞进一个请求」：5000 块的文档会在单请求里压入约 200 万 token，服务端算不完，30s 读超时后连接被网关改写为 `application/octet-stream`，前端只看到一句类型转换错误，随后逐条重试又把服务打满。
+
+**Embedding 分批引擎**（`EmbeddingService`）：
+
+- 分批：按「条数 + 估算 token」双约束切批（默认 8 条 / 4096 token），`plan()` 保证单条超预算时也至少成一批。
+- 闸门：全局 `Semaphore` 限制在途请求数（默认 1）；查询侧（`embed(String)`）优先于入库批量，批量在拿许可前会让行最多 5s。
+- 重试：只有 5xx / 408 / 429 / 网络异常按指数退避重试（默认 2 次，退避 500ms 起）；4xx 与「响应非 JSON」视为不可重试，立即失败。
+- 拆批：整批最终失败且 `split-on-failure=true` 时二分递归（深度 ≤3），定位坏块并保住其它块。
+- 超时分离：入库批量走长读超时（默认 120s），查询单条走短超时（默认 30s）。
+- 可读错误：响应按字节读取后自行解析，非 2xx 或非 JSON 时给出 `HTTP xxx（Content-Type=...，请求 N 条）；前 300 字：...`，不再抛类型转换异常。
+
+**异步入库队列**（`KnowledgeIngestService`）：
+
+- `POST /api/knowledge/upload` 只做轻校验（格式、空文件、embedding 可用、同名在途），随后 `markProcessing` 并入队立即返回 `async:true`；解析、切块、向量化在单线程 worker（`knowledge-ingest`）里串行执行。
+- 状态写入 `FileMeta.status/progress/error`：`PROCESSING`（进度 1–99）→ `READY` 或 `FAILED`；工作台按状态显示进度条、失败原因与「重试」按钮。
+- 失败重试走 `POST /api/knowledge/files/{filename}/retry`，用 `data/knowledge` 里保存的原文重新入库；没有原文时提示重新上传。
+- 同一文件名在途时会拒绝重复提交；队列满（默认 50）时立即失败并把原因写进元数据，不会静默丢文件。
+- `rag.ingest.async=false` 可退回同步上传（旧行为，便于脚本/测试）。
+
+**Rerank 内网适配**（`RagRerankService`）：
+
+- `base-url` 是唯一必填项；`api-key` 为空时不发送 `Authorization`，直连无鉴权的内网 rerank。
+- `body-style: flat` 发送平铺请求 `{"model","query","documents","top_n"}`（适配 `/v1/rerank` 网关）；`dashscope` 保留旧嵌套结构。
+- 响应先读根级 `results[]`，再回退 `output.results[]`；分数优先 `relevance_score`，缺失时回退 `score`。
+- 5xx / 429 / 超时按 `retries` 重试；失败批次保留原分数，全部失败时整次检索按「未精排」降级并在 `degraded` 里给出原因。
+
+涉及配置：
+
+```yaml
+rag:
+  embed:
+    batch-size: 8                     # 单请求条数上限
+    max-tokens-per-request: 4096      # 单请求估算 token 上限
+    max-concurrent: 1                 # 全局在途请求数
+    throttle-ms: 100                  # 批间等待
+    connect-timeout-ms: 10000
+    read-timeout-ms: 120000           # 入库批量读超时
+    query-timeout-ms: 30000           # 查询单条读超时
+    retries: 2
+    retry-backoff-ms: 500
+    split-on-failure: true
+  ingest:
+    async: true                       # 关闭则同步上传
+    queue-capacity: 50
+  rerank:
+    base-url: http://<内网host>:<port>/v1/rerank   # 完整路径；为空则跳过精排
+    api-key: ""                       # 内网无鉴权时留空
+    body-style: flat                  # flat | dashscope
+    model: BAAI/bge-reranker-v2-m3
+    batch-size: 20
+    timeout-ms: 5000
+    retries: 2
+```
+
+对应管理接口：`GET /api/knowledge/ingest`（队列快照）、`POST /api/knowledge/files/{filename}/retry`（原文重试）；设置页展示 `异步入库 / 队列容量 / Embedding 批大小 / 单批 token / 并发 / 读超时 / Rerank 模型 / 请求格式 / 地址是否配置`。
+
 ## 5. 用户体系：账号、SSO、角色与知识权限
 
 内嵌到大系统作为子页面时，`UserContextFilter` 按「会话 Cookie → Bearer → SSO 令牌 → 受信网关头 → 匿名」的顺序解析身份，
@@ -440,6 +521,8 @@ agent:
   orchestration:
     parallel-max-agents: 6
     parallel-worker-timeout-seconds: 300
+    worker-output-max-chars: 12000
+    dispatch-heartbeat-seconds: 10
   permission:
     mode: BYPASS                   # BYPASS / DEFAULT / STRICT
 ```
@@ -458,7 +541,9 @@ agent:
 - **跨窗口联动**：问答页 `js/map-bridge.js` 与地球窗口用同源 `BroadcastChannel('agentchat-earth-v1')` 通信；窗口带 `?chatId=`，通过 `hello/sync` 补齐当前标注；关闭后重开、刷新问答页都能重新对齐。要求同一浏览器同一 origin/profile。
 - **3D/2D 自动切换**：地球窗口不再有 3D/2D 按钮。3D 滚轮放大到相机高度 ≤ `autoSwitch.to2dHeight`（默认 1.5M 米）自动切 2D；2D 滚轮缩小到层级 ≤ `autoSwitch.to3dZoom`（默认 3.5）自动切回 3D；中间留滞回区，程序化 `fit` 不触发。阈值在 `earth/config.js` 可改。
 - **SDK 外置**：Cesium 的 `Build/Cesium/*` 放到 `map-assets/cesium/`，OpenLayers v6.15.1 的 `ol.js`/`ol.css` 放到 `map-assets/ol/`；通过 `app.map.assets-dir`（默认 `./map-assets`）提供，不打进 jar。当前工作区已放入 Cesium 1.95.0、OL 6.15.1 单文件包，便于本机直接验收。
-- **后端**：`map_render` / `map_view` / `map_clear` 三个工具；工具经 `RuntimeContext` 取 `conversationId`，用 `RunRegistry` 找到当前 SSE 并推送 `map` 事件，Multi Agent worker 同样生效。后端只下发语义 `style` 与几何，不下发颜色/图标/线宽/图例文案；线要素可直接写 `cities` 由后端解析。
+- **后端**：`map_render` / `map_view` / `map_clear` / `map_styles` 工具；工具经 `RuntimeContext` 取 `conversationId`，用 `RunRegistry` 找到当前 SSE 并推送 `map` 事件，Multi Agent worker 同样生效。后端只下发语义 `style` 与几何，不下发颜色/图标/线宽/图例文案；线要素可直接写 `cities` 由后端解析。
+- **形状**：协议 `agentchat.plot/v2` 支持点、线、面、带孔面、圆、椭圆、扇形、圆柱、圆锥；3D 用 Cesium 原生几何，2D 把圆/椭圆/扇形转 Polygon，圆柱/圆锥按 `shapes.fallback2d` 画底面投影或跳过。尺寸可省略，前端按 `shapes.defaults` 补默认；高度/航向可选。
+- **动态配置页**：管理控制台 `#/admin/plot`（左侧“数字地球”）可编辑样式、8 种形状的启用/维度/默认尺寸、图标库和原始 JSON；保存走 `PUT /api/admin/plot/config`（`version` 乐观锁），写入外部 `plot-config/plot-styles.json`，并通过 BroadcastChannel 让已打开的地球窗口热重载，无需重启 Java 或重建前端。远程管理接口需 `X-Admin-Token`。
 - **标绘样式可扩展**：外观集中在 `earth-ui/public/plot-styles.json` 与 `public/plot-icons/`；改颜色、线型、图标、图例文案只改前端文件，后端不需要加白名单。内网已有图片可放到 jar 外部的 `./plot-images/`（`PLOT_IMAGES_DIR` 可改），通过 `/plot-images/xxx.png` 引用；也支持完整 URL、根路径和 `data:`。新增样式、继承、别名与校验见 [docs/plot-protocol.md](docs/plot-protocol.md)。
 - **历史回放**：`ChatMessage.mapCommands` 持久化本轮地图命令；打开历史会话时回放最后一条带命令的助手消息，并同步到已打开的地球窗口。
 - **离线底图**：默认用 `map-assets/basemap/natural-earth-ii/` 的 z0–z5 瓦片（Natural Earth 1:50m，公共领域），不依赖 Cesium Ion；留空 `basemap.baseUrl` 时回退 Cesium 自带瓦片，也可在 `earth/config.js` 切换内网 XYZ/单张影像。
@@ -478,7 +563,7 @@ mvn test          # 单元测试（含状态隔离、注入、编排、SSE 映�
 mvn verify        # 打包 + 测试
 ```
 
-当前基线：256 个测试通过（2 skipped，含需要 `-Drag.eval=true` 才运行的 RAG 评测），其中地图/标绘相关 28 个。
+当前基线：313 个测试通过（2 skipped，含需要 `-Drag.eval=true` 才运行的 RAG 评测），其中地图/标绘相关 28 个。
 surefire 已固定 `-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8`：Milvus BM25 中文检索依赖 JVM 默认字符集，测试 JVM 与生产 JVM 必须一致。
 
 ## 9. 已知限制

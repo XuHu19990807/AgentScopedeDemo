@@ -303,6 +303,40 @@ button { cursor: pointer; }
   50% { opacity: 0.3; }
 }
 
+/* 多 Agent 过程轨迹：仅在 worker 有工具动作时显示，最多 40 行 */
+.agent-trace {
+  max-height: 128px;
+  overflow-y: auto;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--line);
+  background: var(--bg-soft);
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.agent-trace[hidden] { display: none; }
+.agent-trace-row { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-trace-row.error { color: var(--danger); }
+
+/* 引用来源：助手消息底部，顶层 RAG 与 worker 检索合并展示 */
+.msg-sources {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.msg-sources-title { color: var(--text-2); margin-bottom: 4px; font-weight: 600; }
+.msg-source { display: flex; gap: 8px; color: var(--text-3); }
+.msg-source .src-id { color: var(--accent); font-variant-numeric: tabular-nums; flex: none; }
+.msg-source .src-file { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg-source .src-loc { margin-left: auto; flex: none; }
+
 .health-badge {
   min-width: 44px;
   text-align: center;

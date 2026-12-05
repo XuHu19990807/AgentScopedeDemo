@@ -16,7 +16,6 @@ const MAX_FILES = 5;
 const MAX_FILE_SIZE = 20 * 1024 * 1024;
 const PARALLEL_KEY = 'agentchat.orchestrateParallel';
 const MODEL_KEY = 'agentchat.model';
-const MODE_LABELS = { chat: '对话', deep: '深度思考', orchestrate: '多 Agent' };
 const ALLOWED_EXTENSIONS = new Set([
   '.pdf', '.docx', '.xlsx', '.xls',
   '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.log',
@@ -39,6 +38,7 @@ const state = {
   usage: null,
   modelId: null,
   modelUsage: null,
+  sources: [],
 };
 
 /** 待发送附件：id -> {id,name,size,chars,status} */
@@ -273,10 +273,7 @@ async function send(text, regenerateFromSeq, fileIdsOverride) {
               if (data.modelFallbackReason) {
                 assistant.appendChild(note(data.modelFallbackReason));
               }
-              if (data.mode && data.mode !== state.mode) {
-                assistant.appendChild(note(
-                  `本轮按「${MODE_LABELS[data.mode] || data.mode}」执行（附件消息不支持多 Agent 编排）`));
-              }
+              state.sources = [];
               break;
             }
             case 'delta': {
@@ -311,6 +308,23 @@ async function send(text, regenerateFromSeq, fileIdsOverride) {
             }
             case 'agent_result': {
               upsertAgentChip(assistant, data, data.status && data.status !== 'ok' ? 'error' : 'ok');
+              break;
+            }
+            case 'agent_error': {
+              upsertAgentChip(assistant, data, 'error');
+              appendAgentTrace(assistant, data, '失败');
+              break;
+            }
+            case 'agent_progress': {
+              updateAgentProgress(assistant, data);
+              break;
+            }
+            case 'agent_tool': {
+              updateAgentTool(assistant, data);
+              break;
+            }
+            case 'sources': {
+              renderSources(assistant, data);
               break;
             }
             case 'file_created': {
@@ -442,6 +456,9 @@ function renderHistory(messages) {
         name: file.name,
         size: file.size,
       }));
+      if (message.sources && message.sources.length) {
+        renderSources(element, { citations: message.sources });
+      }
       if (message.status === 'cancelled') element.appendChild(note('已停止生成'));
       if (message.status === 'error') element.appendChild(note('生成失败：' + (message.error || '未知错误'), true));
       appendStats(element, message);
@@ -479,6 +496,7 @@ function createAssistant() {
   element.innerHTML = `
     <div class="msg-head"><span class="avatar">A</span><span class="name">AgentChat</span></div>
     <div class="agent-strip"></div>
+    <div class="agent-trace" hidden></div>
     <div class="msg-body"></div>
     <span class="caret" aria-hidden="true"></span>
     <div class="tool-list"></div>
@@ -665,7 +683,7 @@ function upsertAgentChip(element, data, phase) {
   chip.classList.remove('running', 'ok', 'error');
   chip.classList.add(phase);
   if (isSummary) chip.classList.add('summary');
-  const label = data.agentName || (isSummary ? '汇总' : `Agent ${index + 1}`);
+  const label = data.agentName || data.name || (isSummary ? '汇总' : `Agent ${index + 1}`);
   chip.querySelector('.chip-label').textContent = label;
   const meta = chip.querySelector('.chip-meta');
   if (phase === 'running') meta.textContent = isSummary ? '合并中…' : '执行中…';
@@ -675,6 +693,72 @@ function upsertAgentChip(element, data, phase) {
   if (data.error) tip.push(`错误：${data.error}`);
   if (data.preview) tip.push(data.preview);
   chip.title = tip.join('\n');
+  scrollToBottom();
+}
+
+/** worker 心跳：把执行中的芯片元信息改成"执行中…"，让用户知道任务还活着 */
+function updateAgentProgress(element, data) {
+  const strip = element.querySelector('.agent-strip');
+  if (!strip) return;
+  const index = Number.isInteger(data.index) ? data.index : null;
+  const chip = index === null ? strip.lastElementChild : strip.querySelector(`[data-agent-index="${index}"]`);
+  if (!chip) return;
+  const meta = chip.querySelector('.chip-meta');
+  if (meta && chip.classList.contains('running')) meta.textContent = '执行中…';
+}
+
+/** worker 的工具事件：记到 trace 行里，避免和主 Agent 的工具卡片混淆 */
+function updateAgentTool(element, data) {
+  if (!data || !data.tool) return;
+  const label = data.agentName || data.agentId || 'worker';
+  const phaseText = {
+    call: '开始',
+    call_end: '调用模型',
+    result_start: '返回',
+    done: '完成',
+  }[data.phase] || data.phase || '';
+  appendAgentTrace(element, {
+    agentName: `${label} · ${data.tool}${phaseText ? `（${phaseText}）` : ''}`,
+  });
+}
+
+/** 编排过程轨迹：最多保留 40 行，超出时丢弃最早的行 */
+function appendAgentTrace(element, data, suffix) {
+  const trace = element.querySelector('.agent-trace');
+  if (!trace) return;
+  trace.hidden = false;
+  const row = document.createElement('div');
+  row.className = 'agent-trace-row' + (suffix === '失败' ? ' error' : '');
+  const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const text = data.agentName || data.agentId || data.name || 'worker';
+  row.textContent = `${time} ${text}${suffix ? ` ${suffix}` : ''}`;
+  trace.appendChild(row);
+  while (trace.children.length > 40) trace.removeChild(trace.firstElementChild);
+  trace.scrollTop = trace.scrollHeight;
+}
+
+/** 引用来源：顶层 RAG 与 worker 检索都汇总到这里，late 事件只更新内容 */
+function renderSources(element, data) {
+  const citations = (data && data.citations) || [];
+  if (!citations.length) return;
+  element._sources = citations;
+  let box = element.querySelector('.msg-sources');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'msg-sources';
+    const actions = element.querySelector('.msg-actions');
+    if (actions) element.insertBefore(box, actions);
+    else element.appendChild(box);
+  }
+  box.innerHTML = `<div class="msg-sources-title">参考来源（${citations.length}）</div>` +
+    citations.map((item) => {
+      const id = escapeHtml(item.id || '');
+      const file = escapeHtml(item.filename || '未知文件');
+      const location = escapeHtml(item.location || '');
+      return `<div class="msg-source"><span class="src-id">${id}</span>` +
+        `<span class="src-file">${file}</span>` +
+        `<span class="src-loc">${location}</span></div>`;
+    }).join('');
   scrollToBottom();
 }
 

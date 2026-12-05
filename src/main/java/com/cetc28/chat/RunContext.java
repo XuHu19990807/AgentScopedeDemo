@@ -55,6 +55,9 @@ public class RunContext {
     /** 本轮注入的知识库引用（随消息一起持久化，便于事后核对答案依据）。 */
     private final List<com.cetc28.rag.Citation> citations = Collections.synchronizedList(new ArrayList<>());
 
+    /** 编排模式下 worker 的引用收集器；非编排模式为 null。 */
+    private volatile com.cetc28.rag.CitationCollector citationCollector;
+
     /** 本轮地图指令（replace/view/clear），随助手消息持久化以支持历史回放。 */
     private final List<com.cetc28.map.MapCommand> mapCommands = Collections.synchronizedList(new ArrayList<>());
     private final AtomicInteger mapSeq = new AtomicInteger();
@@ -138,6 +141,11 @@ public class RunContext {
     public void replaceMapCommands(com.cetc28.map.MapCommand command) {
         mapCommands.clear();
         if (command != null) mapCommands.add(command);
+    }
+
+    public com.cetc28.rag.CitationCollector getCitationCollector() { return citationCollector; }
+    public void setCitationCollector(com.cetc28.rag.CitationCollector citationCollector) {
+        this.citationCollector = citationCollector;
     }
 
     public List<com.cetc28.rag.Citation> citations() { return citations; }

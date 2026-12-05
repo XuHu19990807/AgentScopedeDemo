@@ -9,6 +9,7 @@ import com.cetc28.identity.UserProfileService;
 import com.cetc28.memory.UserMemoryService;
 import com.cetc28.modelconfig.ChatProfile;
 import com.cetc28.modelconfig.ModelRuntime;
+import com.cetc28.rag.CitationCollector;
 import com.cetc28.rag.KnowledgeRetriever;
 import com.cetc28.rag.RagContextBuilder;
 import com.cetc28.rag.RagProperties;
@@ -163,13 +164,8 @@ public class ChatService {
             }
 
             String content = typedContent.isEmpty() ? DEFAULT_FILE_PROMPT : typedContent;
-            ChatMode requestedMode = ChatMode.from(request.getMode());
-            // 附件内容已直接注入上下文；orchestrate 的 worker 无法访问对话附件，降级为直答
-            ChatMode mode = requestedMode == ChatMode.ORCHESTRATE && !files.isEmpty()
-                    ? ChatMode.CHAT : requestedMode;
-            if (mode != requestedMode) {
-                log.info("附件消息从 {} 降级为 {} 直答", requestedMode.value(), mode.value());
-            }
+            ChatMode mode = ChatMode.from(request.getMode());
+            // 附件文本会进入 orchestrator 与 worker 共享上下文，因此编排模式不再降级直答。
             // 并行 + 汇总仅对编排模式生效
             boolean parallel = Boolean.TRUE.equals(request.getParallel()) && mode == ChatMode.ORCHESTRATE;
 
@@ -225,6 +221,9 @@ public class ChatService {
             }
             // 知识库检索在 meta 之前完成：失败/为空都不影响对话，只是不带引用
             KnowledgeContext knowledge = retrieveKnowledge(content, files, run, userId);
+            CitationCollector citationCollector = mode == ChatMode.ORCHESTRATE
+                    ? new CitationCollector(run.citations()) : null;
+            run.setCitationCollector(citationCollector);
 
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("conversationId", conversation.getId());
@@ -242,7 +241,8 @@ public class ChatService {
             sendSources(emitter, knowledge);
 
             Flux<StreamEvent> events = eventsFor(mode, content, conversation.getId(), userId,
-                    fileContext, memoryContext, knowledge, parallel, selection.profileId());
+                    fileContext, memoryContext, knowledge, parallel, selection.profileId(),
+                    citationCollector);
             RunContext finalRun = run;
             Disposable disposable = events
                     .doOnNext(event -> onEvent(finalRun, event))
@@ -311,13 +311,10 @@ public class ChatService {
     private Flux<StreamEvent> eventsFor(ChatMode mode, String content, String conversationId,
                                         String userId, String fileContext, String memoryContext,
                                         KnowledgeContext knowledge, boolean parallel,
-                                        String modelProfileId) {
+                                        String modelProfileId, CitationCollector citationCollector) {
         if (mode == ChatMode.ORCHESTRATE) {
-            String merged = (fileContext == null || fileContext.isBlank())
-                    ? content
-                    : fileContext + "\n\n[用户问题]\n" + content;
-            // 参考材料统一注入 RuntimeContext：orchestrator 与 worker 共享同一份证据，
-            // 由 dispatch_agents 工具负责转发，避免子智能体各自重复检索。
+            // 用户消息保持原文；附件文本与画像/知识一起放进共享上下文，
+            // orchestrator 和 worker 都能看到，和纯对话模式的注入方式一致。
             StringBuilder orchestrationContext = new StringBuilder();
             if (memoryContext != null && !memoryContext.isBlank()) {
                 orchestrationContext.append("[用户偏好与画像]\n").append(memoryContext);
@@ -326,8 +323,13 @@ public class ChatService {
                 if (orchestrationContext.length() > 0) orchestrationContext.append("\n\n");
                 orchestrationContext.append(knowledge.injected().promptBlock());
             }
+            if (fileContext != null && !fileContext.isBlank()) {
+                if (orchestrationContext.length() > 0) orchestrationContext.append("\n\n");
+                orchestrationContext.append(fileContext);
+            }
             String context = orchestrationContext.length() == 0 ? null : orchestrationContext.toString();
-            return coordinationService.stream(merged, userId, conversationId, context, modelProfileId);
+            return coordinationService.stream(content, userId, conversationId, context,
+                    modelProfileId, parallel, citationCollector);
         }
         String agentId = mode == ChatMode.DEEP ? "deep" : "chat";
         Optional<AgentBase> agent = agentRegistry.getAgent(agentId);
@@ -446,7 +448,12 @@ public class ChatService {
                 }
                 case "tool_result_end" -> closeTool(run, str(data, "callId"), str(data, "state"), null);
                 // 编排过程事件：只透传给前端展示"哪个 Agent 在执行"，不计入正文/工具记录
-                case "agent_start", "agent_result" -> publisher.send(run.getEmitter(), type, toStringMap(data));
+                case "agent_start", "agent_result", "agent_error", "agent_tool" ->
+                        publisher.send(run.getEmitter(), type, toStringMap(data));
+                // 编排心跳：只用于重置 Flux 的空闲计时，不产生正文
+                case "agent_progress" -> {
+                    // no-op
+                }
                 // 官方 AGENT_END：模型/工具循环已经结束，后面只剩记忆 flush / session offload。
                 // 先记下来，出了同步块再收尾，避免在锁内关闭 SSE。
                 case "agent_end" -> agentEnded = true;
@@ -464,6 +471,11 @@ public class ChatService {
                     payload.put("totalTokens", totalTokens);
                     payload.put("modelName", run.getModelName());
                     payload.put("modelCalls", run.getModelCalls());
+                    String agentId = str(data, "agentId");
+                    if (!agentId.isEmpty()) {
+                        payload.put("agentId", agentId);
+                        payload.put("agentName", str(data, "agentName"));
+                    }
                     publisher.send(run.getEmitter(), "model_usage", payload);
                 }
                 case "error" -> {
@@ -518,6 +530,21 @@ public class ChatService {
 
         long elapsedMs = Math.max(0, System.currentTimeMillis() - run.getStartedAt());
         long toolsWallMs = toolsWallMs(tools);
+
+        // 编排模式下 worker 的引用在运行中才产生；在收尾时合并并补发一次 sources，
+        // 保证正文里的 [K#] 与最终来源、持久化记录完全一致。
+        CitationCollector collector = run.getCitationCollector();
+        if (collector != null) {
+            int before = run.citations().size();
+            var merged = collector.snapshot();
+            if (merged.size() > before) {
+                run.setCitations(merged);
+                Map<String, Object> sources = new LinkedHashMap<>();
+                sources.put("citations", merged);
+                sources.put("late", true);
+                publisher.send(run.getEmitter(), "sources", sources);
+            }
+        }
 
         List<ChatAttachment> outputs;
         try {

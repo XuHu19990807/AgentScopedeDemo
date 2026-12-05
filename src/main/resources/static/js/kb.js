@@ -18,6 +18,8 @@ const state = {
   chunkPage: null,
   draggingChunk: null,
   draggingFile: null,
+  pollTimer: null,
+  ingestTimer: null,
 };
 
 let root = null;
@@ -26,6 +28,10 @@ let root = null;
 
 export async function renderKnowledgeWorkbench(body) {
   root = body;
+  if (state.ingestTimer) {
+    clearInterval(state.ingestTimer);
+    state.ingestTimer = null;
+  }
   root.innerHTML = `
     <div class="kb">
       <section class="kb-side">
@@ -132,14 +138,29 @@ function renderDocList() {
     list.innerHTML = `<div class="cs-empty">${state.files.length ? '没有匹配的文档' : '暂无文档'}</div>`;
     return;
   }
-  list.innerHTML = visible.map((file) => `
-    <div class="kb-doc ${file.filename === state.selected ? 'active' : ''}" data-doc="${escapeHtml(file.filename)}" draggable="true">
+  list.innerHTML = visible.map((file) => {
+    const status = file.status || 'READY';
+    const progress = Math.max(0, Math.min(100, file.progress || 0));
+    const badge = status === 'PROCESSING'
+      ? `<span class="kb-status processing">处理中 ${progress}%</span>`
+      : status === 'FAILED'
+        ? `<span class="kb-status failed" title="${escapeHtml(file.error || '处理失败')}">失败</span>`
+        : '';
+    const bar = status === 'PROCESSING'
+      ? `<div class="kb-progress"><i style="width:${progress}%"></i></div>` : '';
+    const retry = status === 'FAILED'
+      ? `<button class="kb-doc-retry" data-retry="${escapeHtml(file.filename)}" title="用原文重新入库">重试</button>` : '';
+    return `
+    <div class="kb-doc ${file.filename === state.selected ? 'active' : ''} ${status === 'FAILED' ? 'failed' : ''}" data-doc="${escapeHtml(file.filename)}" draggable="true">
       <span class="kb-doc-handle" title="拖拽排序">⋮⋮</span>
       <div class="kb-doc-main">
         <div class="kb-doc-name" title="${escapeHtml(file.filename)}">${escapeHtml(file.filename)}</div>
-        <div class="kb-doc-meta"><span class="kb-chip">${escapeHtml(file.domain || 'default')}</span>${file.chunkCount || 0} 段${file.disabledCount ? ` · 停用 ${file.disabledCount}` : ''} · ${Math.round((file.fileSize || 0) / 1024)} KB</div>
+        <div class="kb-doc-meta"><span class="kb-chip">${escapeHtml(file.domain || 'default')}</span>${file.chunkCount || 0} 段${file.disabledCount ? ` · 停用 ${file.disabledCount}` : ''} · ${Math.round((file.fileSize || 0) / 1024)} KB ${badge}</div>
+        ${bar}
       </div>
-    </div>`).join('');
+      ${retry}
+    </div>`;
+  }).join('');
 
   list.querySelectorAll('.kb-doc').forEach((row) => {
     row.addEventListener('click', async () => {
@@ -179,6 +200,35 @@ function renderDocList() {
       await persistFileOrder(order);
     });
   });
+
+  list.querySelectorAll('.kb-doc-retry').forEach((button) => {
+    button.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      const filename = button.dataset.retry;
+      button.disabled = true;
+      try {
+        const data = await post(`/api/knowledge/files/${encodeURIComponent(filename)}/retry`, {});
+        toast((data && data.message) || '已提交重试');
+        await loadFiles();
+      } catch (error) {
+        toast(error.message || '重试失败', 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+  scheduleIngestPolling();
+}
+
+/** 有文件在后台处理时，每 2 秒刷新一次列表（不做整页重建）。 */
+function scheduleIngestPolling() {
+  if (state.pollTimer) return;
+  if (!state.files.some((file) => (file.status || 'READY') === 'PROCESSING')) return;
+  state.pollTimer = setTimeout(async () => {
+    state.pollTimer = null;
+    if (!document.body.contains(root)) return;
+    await loadFiles();
+  }, 2000);
 }
 
 async function persistFileOrder(order) {
@@ -217,7 +267,7 @@ async function handleUploads(files) {
       });
       bar.style.width = '100%';
       if (data && data.success) {
-        status.textContent = `完成 · ${data.chunkCount} 段`;
+        status.textContent = data.async ? '已入队 · 后台处理中' : `完成 · ${data.chunkCount} 段`;
       } else {
         item.classList.add('err');
         status.textContent = (data && data.message) || '失败';

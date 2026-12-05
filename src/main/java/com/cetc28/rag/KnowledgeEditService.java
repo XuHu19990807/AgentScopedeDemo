@@ -459,20 +459,8 @@ public class KnowledgeEditService {
 
     private List<float[]> embedAll(List<String> texts) {
         if (texts.isEmpty()) return List.of();
-        List<float[]> vectors = embeddingService.embedBatch(texts);
-        int retries = Math.max(0, props.getEmbed().getRetries());
-        for (int round = 0; round < retries; round++) {
-            List<Integer> missing = new ArrayList<>();
-            for (int i = 0; i < texts.size(); i++) {
-                float[] vector = i < vectors.size() ? vectors.get(i) : null;
-                if (vector == null || vector.length == 0) missing.add(i);
-            }
-            if (missing.isEmpty()) break;
-            for (int index : missing) {
-                float[] vector = embeddingService.embed(texts.get(index));
-                if (vector != null && vector.length > 0 && index < vectors.size()) vectors.set(index, vector);
-            }
-        }
+        // 分批/重试/拆批/并发闸门都在 EmbeddingService.embedTexts 里统一处理
+        List<float[]> vectors = embeddingService.embedTexts(texts, null);
         List<float[]> valid = new ArrayList<>(vectors.size());
         for (float[] vector : vectors) {
             if (vector == null || vector.length == 0) {

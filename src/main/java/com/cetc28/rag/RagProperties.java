@@ -21,6 +21,7 @@ public class RagProperties {
 
     private Chunk chunk = new Chunk();
     private Embed embed = new Embed();
+    private Ingest ingest = new Ingest();
     private Retrieve retrieve = new Retrieve();
     private Inject inject = new Inject();
     private Verify verify = new Verify();
@@ -57,12 +58,41 @@ public class RagProperties {
 
     @Data
     public static class Embed {
-        /** 批量 embedding 的批大小 */
-        private int batchSize = 16;
+        /**
+         * 单个 embedding 请求的最大条数。
+         *
+         * <p>低算力本地模型（bge-m3 等）对单请求体量非常敏感：整篇文档一次请求会让服务端长时间
+         * 计算直至网关超时（表现为读超时 + 非 JSON 响应）。默认 8 条，约 3600 token/请求。
+         */
+        private int batchSize = 8;
+        /** 单个请求的估算 token 上限（与 batchSize 共同决定切批） */
+        private int maxTokensPerRequest = 4096;
+        /** 全局同时进行的 embedding 请求数（低算力服务建议 1） */
+        private int maxConcurrent = 1;
+        /** 相邻两个请求之间的最小间隔（毫秒），给本地模型留出喘息时间 */
+        private long throttleMs = 100;
+        /** 连接超时（毫秒） */
+        private int connectTimeoutMs = 10000;
+        /** 批量入库的读超时（毫秒）；本地低算力模型一次 8 条可能需要数十秒 */
+        private int readTimeoutMs = 120000;
+        /** 查询侧单条 embedding 的读超时（毫秒）：检索不能被入库拖住 */
+        private int queryTimeoutMs = 30000;
+        /** 整批失败后的重试次数（只重试可重试错误） */
+        private int retries = 2;
+        /** 重试退避基数（毫秒）：第 n 次重试等待 base * 2^(n-1) */
+        private long retryBackoffMs = 500;
+        /** 整批最终失败时是否二分拆批，定位坏块并保住其它块 */
+        private boolean splitOnFailure = true;
         /** 向量维度；0 = 探测（探测失败则退化为纯 BM25 检索） */
         private int dimension = 0;
-        /** 单条 embedding 失败后的重试次数 */
-        private int retries = 2;
+    }
+
+    @Data
+    public static class Ingest {
+        /** 是否异步入库：上传接口秒回，解析/切块/向量化在后台单线程执行 */
+        private boolean async = true;
+        /** 异步队列容量；满后接口返回 429，避免无限堆积把内存打满 */
+        private int queueCapacity = 50;
     }
 
     @Data
@@ -128,17 +158,28 @@ public class RagProperties {
     public static class Rerank {
         /** 精排开关；接口不可达时自动退回 RRF 顺序 */
         private boolean enabled = true;
-        /** DashScope text-rerank 兼容地址 */
+        /**
+         * 精排服务地址。<b>需要写完整路径</b>，例如 http://10.0.0.8:8080/v1/rerank
+         * （OpenAI 兼容的重排服务）。为空时跳过精排。
+         */
         private String baseUrl = "";
+        /** API Key：内网服务可不填；为空时不发送 Authorization 头 */
         private String apiKey = "";
-        private String model = "gte-rerank-v2";
+        private String model = "BAAI/bge-reranker-v2-m3";
+        /**
+         * 请求体格式：flat = {"model","query","documents","top_n"}（bge-reranker / TEI 风格）；
+         * dashscope = {"model","input":{...},"parameters":{...}}（DashScope text-rerank）。
+         */
+        private String bodyStyle = "dashscope";
         /** 精排后保留的候选条数 */
         private int topN = 100;
         /** 送去精排的候选上限（精排是最贵的一步，需要封顶） */
         private int maxCandidates = 200;
-        /** 单次精排请求的文档条数（DashScope 单请求有上限） */
+        /** 单次精排请求的文档条数 */
         private int batchSize = 50;
-        private long timeoutMs = 3000;
+        private long timeoutMs = 5000;
+        /** 可重试错误（5xx/429/超时）的重试次数 */
+        private int retries = 2;
     }
 
     @Data

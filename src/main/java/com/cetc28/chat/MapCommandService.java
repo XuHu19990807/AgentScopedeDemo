@@ -43,6 +43,20 @@ public class MapCommandService {
     private static final int MAX_NAME = 80;
     private static final int MAX_DESCRIPTION = 300;
     private static final int MAX_CITIES = 50;
+    private static final int MAX_HOLES = 50;
+
+    private static final double MIN_RADIUS = 0.1;
+    private static final double MAX_RADIUS = 5_000_000;
+    private static final double MIN_HEIGHT = 0.1;
+    private static final double MAX_HEIGHT = 1_000_000;
+    private static final double MIN_BASE_HEIGHT = -1000;
+    private static final double MAX_BASE_HEIGHT = 10_000_000;
+    private static final double MIN_ALTITUDE = -1000;
+    private static final double MAX_ALTITUDE = 10_000_000;
+    private static final double MIN_ANGLE = -720;
+    private static final double MAX_ANGLE = 720;
+    private static final double MIN_HEADING = 0;
+    private static final double MAX_HEADING = 360;
 
     /**
      * style 是前端样式表的语义 id，不是颜色/CSS。
@@ -211,9 +225,7 @@ public class MapCommandService {
         }
         String kind = lower(text(node, "kind"));
         if (isBlank(kind)) kind = MapFeature.KIND_POINT;
-        if (!MapFeature.KIND_POINT.equals(kind)
-                && !MapFeature.KIND_LINE.equals(kind)
-                && !MapFeature.KIND_POLYGON.equals(kind)) {
+        if (!isShapeKind(kind)) {
             skippedNames.add(firstNonBlank(text(node, "name"), text(node, "city"), "第 " + (index + 1) + " 项"));
             return null;
         }
@@ -262,8 +274,96 @@ public class MapCommandService {
                     .province(clip(province, MAX_NAME))
                     .lon(lon)
                     .lat(lat)
+                    .altitude(numberInRange(node, "altitude", MIN_ALTITUDE, MAX_ALTITUDE))
+                    .heading(numberInRange(node, "heading", MIN_HEADING, MAX_HEADING))
+                    .dimension(normalizeDimension(text(node, "dimension")))
                     .style(normalizeStyleToken(style, MapFeature.KIND_POINT))
                     .description(description)
+                    .build();
+        }
+
+        // 圆/椭圆/扇形/圆柱/圆锥：中心点 + 尺寸参数。
+        if (isAreaShape(kind)) {
+            Double lon = number(node, "lon");
+            Double lat = number(node, "lat");
+            if (!validLonLat(lon, lat)) {
+                skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                return null;
+            }
+            String dimension = normalizeDimension(text(node, "dimension"));
+            MapFeature.MapFeatureBuilder builder = MapFeature.builder()
+                    .id(id)
+                    .kind(kind)
+                    .lon(lon)
+                    .lat(lat)
+                    .dimension(dimension)
+                    .style(normalizeStyleToken(style, kind))
+                    .description(description);
+
+            switch (kind) {
+                case MapFeature.KIND_CIRCLE -> {
+                    Double radius = numberInRange(node, "radius", MIN_RADIUS, MAX_RADIUS);
+                    if (provided(node, "radius") && radius == null) {
+                        skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                        return null;
+                    }
+                    builder.radius(radius);
+                }
+                case MapFeature.KIND_ELLIPSE -> {
+                    Double semiMajor = numberInRange(node, "semiMajor", MIN_RADIUS, MAX_RADIUS);
+                    Double semiMinor = numberInRange(node, "semiMinor", MIN_RADIUS, MAX_RADIUS);
+                    if ((provided(node, "semiMajor") && semiMajor == null)
+                            || (provided(node, "semiMinor") && semiMinor == null)) {
+                        skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                        return null;
+                    }
+                    builder.semiMajor(semiMajor).semiMinor(semiMinor)
+                            .rotation(numberInRange(node, "rotation", MIN_ANGLE, MAX_ANGLE));
+                }
+                case MapFeature.KIND_SECTOR -> {
+                    Double radius = numberInRange(node, "radius", MIN_RADIUS, MAX_RADIUS);
+                    Double start = numberInRange(node, "startAngle", MIN_ANGLE, MAX_ANGLE);
+                    Double end = numberInRange(node, "endAngle", MIN_ANGLE, MAX_ANGLE);
+                    if ((provided(node, "radius") && radius == null)
+                            || (provided(node, "startAngle") && start == null)
+                            || (provided(node, "endAngle") && end == null)) {
+                        skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                        return null;
+                    }
+                    Double inner = radius == null ? null : numberInRange(node, "innerRadius", 0, radius);
+                    builder.radius(radius).startAngle(start).endAngle(end).innerRadius(inner);
+                }
+                case MapFeature.KIND_CYLINDER, MapFeature.KIND_CONE -> {
+                    Double radius = numberInRange(node, "radius", MIN_RADIUS, MAX_RADIUS);
+                    Double height = numberInRange(node, "height", MIN_HEIGHT, MAX_HEIGHT);
+                    if ((provided(node, "radius") && radius == null)
+                            || (provided(node, "height") && height == null)) {
+                        skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                        return null;
+                    }
+                    Double top = numberInRange(node, "topRadius", 0, MAX_RADIUS);
+                    Double bottom = numberInRange(node, "bottomRadius", MIN_RADIUS, MAX_RADIUS);
+                    builder.radius(radius)
+                            .height(height)
+                            .baseHeight(numberInRange(node, "baseHeight", MIN_BASE_HEIGHT, MAX_BASE_HEIGHT))
+                            .topRadius(top != null ? top : (MapFeature.KIND_CONE.equals(kind) ? 0d : radius))
+                            .bottomRadius(bottom != null ? bottom : radius);
+                }
+                default -> {
+                    skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                    return null;
+                }
+            }
+
+            if (isBlank(name)) name = switch (kind) {
+                case MapFeature.KIND_CIRCLE -> "圆形区域";
+                case MapFeature.KIND_ELLIPSE -> "椭圆区域";
+                case MapFeature.KIND_SECTOR -> "扇形区域";
+                case MapFeature.KIND_CYLINDER -> "柱体";
+                default -> "锥体";
+            };
+            return builder.name(clip(name, MAX_NAME))
+                    .label(clip(firstNonBlank(text(node, "label"), name), MAX_NAME))
                     .build();
         }
 
@@ -312,6 +412,49 @@ public class MapCommandService {
         }
         totalPoints[0] += points;
 
+        List<List<List<Double>>> holes = null;
+        if (MapFeature.KIND_POLYGON.equals(kind)) {
+            JsonNode holesNode = node.get("holes");
+            if (holesNode != null && !holesNode.isNull()) {
+                if (!holesNode.isArray() || holesNode.size() > MAX_HOLES) {
+                    skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                    return null;
+                }
+                holes = new ArrayList<>();
+                for (JsonNode ringNode : holesNode) {
+                    if (ringNode == null || !ringNode.isArray() || ringNode.size() < 3) {
+                        skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                        return null;
+                    }
+                    List<List<Double>> ring = new ArrayList<>();
+                    for (JsonNode point : ringNode) {
+                        if (point == null || !point.isArray() || point.size() < 2) {
+                            skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                            return null;
+                        }
+                        Double hLon = asDouble(point.get(0));
+                        Double hLat = asDouble(point.get(1));
+                        if (!validLonLat(hLon, hLat)) {
+                            skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项"));
+                            return null;
+                        }
+                        ring.add(List.of(hLon, hLat));
+                    }
+                    List<Double> first = ring.get(0);
+                    List<Double> last = ring.get(ring.size() - 1);
+                    if (!first.get(0).equals(last.get(0)) || !first.get(1).equals(last.get(1))) {
+                        ring.add(List.of(first.get(0), first.get(1)));
+                    }
+                    if (totalPoints[0] + ring.size() > MAX_TOTAL_POINTS) {
+                        skippedNames.add(firstNonBlank(name, "第 " + (index + 1) + " 项") + "（坐标点超限）");
+                        return null;
+                    }
+                    totalPoints[0] += ring.size();
+                    holes.add(ring);
+                }
+            }
+        }
+
         if (isBlank(name)) name = MapFeature.KIND_POLYGON.equals(kind) ? "区域" : "路线";
         return MapFeature.builder()
                 .id(id)
@@ -319,9 +462,44 @@ public class MapCommandService {
                 .name(clip(name, MAX_NAME))
                 .label(clip(firstNonBlank(text(node, "label"), name), MAX_NAME))
                 .coords(coords)
+                .holes(holes)
+                .dimension(normalizeDimension(text(node, "dimension")))
                 .style(normalizeStyleToken(style, kind))
                 .description(description)
                 .build();
+    }
+
+    private boolean isShapeKind(String kind) {
+        return MapFeature.KIND_POINT.equals(kind)
+                || MapFeature.KIND_LINE.equals(kind)
+                || MapFeature.KIND_POLYGON.equals(kind)
+                || isAreaShape(kind);
+    }
+
+    private boolean isAreaShape(String kind) {
+        return MapFeature.KIND_CIRCLE.equals(kind)
+                || MapFeature.KIND_ELLIPSE.equals(kind)
+                || MapFeature.KIND_SECTOR.equals(kind)
+                || MapFeature.KIND_CYLINDER.equals(kind)
+                || MapFeature.KIND_CONE.equals(kind);
+    }
+
+    private String normalizeDimension(String raw) {
+        String value = lower(raw);
+        return "2d".equals(value) || "3d".equals(value) || "both".equals(value) ? value : null;
+    }
+
+    private Double numberInRange(JsonNode node, String field, double min, double max) {
+        Double value = number(node, field);
+        if (value == null || !Double.isFinite(value) || value < min || value > max) {
+            return null;
+        }
+        return value;
+    }
+
+    private boolean provided(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        return value != null && !value.isNull();
     }
 
     /**

@@ -1,12 +1,16 @@
 package com.cetc28.tool;
 
+import com.cetc28.identity.KnowledgeScopeService;
 import com.cetc28.rag.KnowledgeBaseService;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -22,13 +26,22 @@ public class FileAnalysisTool {
     @Autowired
     private KnowledgeBaseService knowledgeBaseService;
 
-    @Tool(description = "列出知识库中已上传的所有文件（名称、大小、文本块数）")
-    public String listUploadedFiles() {
-        List<KnowledgeBaseService.FileMeta> files = knowledgeBaseService.listUploadedFiles();
-        if (files.isEmpty()) {
-            return "当前知识库中没有已上传的文件。请先上传文件。";
+    @Autowired
+    private KnowledgeScopeService knowledgeScopeService;
+
+    @Tool(description = "列出知识库中已上传的文件（名称、大小、文本块数）。只返回当前账号有权访问的知识域文件。")
+    public String listUploadedFiles(RuntimeContext context) {
+        KnowledgeScopeService.Scope scope = scopeOf(context);
+        if (scope.denyAll()) {
+            return "当前账号没有知识库访问授权，无法查看文件。";
         }
-        return files.stream()
+        List<KnowledgeBaseService.FileMeta> files = knowledgeBaseService.listUploadedFiles();
+        List<KnowledgeBaseService.FileMeta> visible = scope.admin()
+                ? files : filterByDomains(files, scope.domains());
+        if (visible.isEmpty()) {
+            return "当前账号可访问的知识库中没有已上传的文件。";
+        }
+        return visible.stream()
                 .map(f -> String.format("  - %s（%s，%d 个文本块%s）",
                         f.filename(), f.formattedSize(), f.chunkCount(),
                         f.handledBy() != null && !f.handledBy().isBlank()
@@ -38,7 +51,10 @@ public class FileAnalysisTool {
 
     @Tool(description = "识别文件类型，给出处理建议和可用的处理方式")
     public String detectFileType(
-            @ToolParam(name = "filename", description = "文件名（含扩展名）") String filename) {
+            @ToolParam(name = "filename", description = "文件名（含扩展名）") String filename,
+            RuntimeContext context) {
+        String denied = guard(filename, context);
+        if (denied != null) return denied;
         String type = knowledgeBaseService.detectFileType(filename);
         String suggestion;
         String lower = filename != null ? filename.toLowerCase() : "";
@@ -82,7 +98,10 @@ public class FileAnalysisTool {
     public String searchInFile(
             @ToolParam(name = "filename", description = "文件名（含扩展名）") String filename,
             @ToolParam(name = "query", description = "检索关键词") String query,
-            @ToolParam(name = "limit", description = "返回条数，默认5") int limit) {
+            @ToolParam(name = "limit", description = "返回条数，默认5") int limit,
+            RuntimeContext context) {
+        String denied = guard(filename, context);
+        if (denied != null) return denied;
         List<KnowledgeBaseService.SearchResultEntry> results =
                 knowledgeBaseService.searchInFile(filename, query, limit <= 0 ? 5 : limit);
         if (results.isEmpty()) {
@@ -96,7 +115,10 @@ public class FileAnalysisTool {
     @Tool(description = "读取指定文件的内容块（前若干行），了解文件大致内容")
     public String getFileContent(
             @ToolParam(name = "filename", description = "文件名（含扩展名）") String filename,
-            @ToolParam(name = "maxLines", description = "最多返回行数，默认20") int maxLines) {
+            @ToolParam(name = "maxLines", description = "最多返回行数，默认20") int maxLines,
+            RuntimeContext context) {
+        String denied = guard(filename, context);
+        if (denied != null) return denied;
         List<KnowledgeBaseService.ChunkEntry> chunks = knowledgeBaseService.getFileChunks(filename);
         if (chunks.isEmpty()) {
             return String.format("文件 '%s' 暂无内容或不存在。", filename);
@@ -106,5 +128,41 @@ public class FileAnalysisTool {
                 .limit(limit)
                 .map(c -> String.format("  [第%d行] %s", c.lineNumber(), c.content()))
                 .collect(Collectors.joining("\n"));
+    }
+
+    /** 校验文件存在且当前账号有权访问其知识域；通过返回 null，否则返回给模型的提示。 */
+    private String guard(String filename, RuntimeContext context) {
+        if (filename == null || filename.isBlank()) {
+            return "文件名不能为空。";
+        }
+        KnowledgeScopeService.Scope scope = scopeOf(context);
+        if (scope.denyAll()) {
+            return "当前账号没有知识库访问授权，无法访问文件。";
+        }
+        KnowledgeBaseService.FileMeta meta = knowledgeBaseService.fileMetaOrNull(filename);
+        if (meta == null) {
+            return "文件不存在或已被删除：" + filename;
+        }
+        if (!scope.admin() && !scope.domains().contains(meta.effectiveDomain())) {
+            return "无权访问该文件：它所属的知识域不在当前账号的授权范围内。";
+        }
+        return null;
+    }
+
+    private KnowledgeScopeService.Scope scopeOf(RuntimeContext context) {
+        String userId = context == null ? null : context.getUserId();
+        return knowledgeScopeService.scopeFor(userId);
+    }
+
+    private static List<KnowledgeBaseService.FileMeta> filterByDomains(
+            List<KnowledgeBaseService.FileMeta> files, Set<String> domains) {
+        List<KnowledgeBaseService.FileMeta> result = new ArrayList<>();
+        if (files == null) return result;
+        for (KnowledgeBaseService.FileMeta file : files) {
+            if (domains != null && domains.contains(file.effectiveDomain())) {
+                result.add(file);
+            }
+        }
+        return result;
     }
 }

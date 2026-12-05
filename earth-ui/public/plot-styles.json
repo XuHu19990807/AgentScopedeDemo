@@ -24,6 +24,46 @@
       "dash": null,
       "labelColor": "#e2e8f0",
       "labelBackground": "rgba(15,23,42,.78)"
+    },
+    "circle": {
+      "color": "#38bdf8",
+      "fillAlpha": 0.16,
+      "width": 2,
+      "dash": null,
+      "labelColor": "#e2e8f0",
+      "labelBackground": "rgba(15,23,42,.78)"
+    },
+    "ellipse": {
+      "color": "#a78bfa",
+      "fillAlpha": 0.16,
+      "width": 2,
+      "dash": null,
+      "labelColor": "#e2e8f0",
+      "labelBackground": "rgba(15,23,42,.78)"
+    },
+    "sector": {
+      "color": "#fbbf24",
+      "fillAlpha": 0.2,
+      "width": 2,
+      "dash": null,
+      "labelColor": "#e2e8f0",
+      "labelBackground": "rgba(15,23,42,.78)"
+    },
+    "cylinder": {
+      "color": "#22d3ee",
+      "fillAlpha": 0.3,
+      "width": 2,
+      "dash": null,
+      "labelColor": "#e2e8f0",
+      "labelBackground": "rgba(15,23,42,.78)"
+    },
+    "cone": {
+      "color": "#fb923c",
+      "fillAlpha": 0.3,
+      "width": 2,
+      "dash": null,
+      "labelColor": "#e2e8f0",
+      "labelBackground": "rgba(15,23,42,.78)"
     }
   },
   "themes": {
@@ -121,6 +161,113 @@
     "polygon": {
       "kind": "polygon",
       "label": "面"
+    },
+    "circle": {
+      "kind": "circle",
+      "label": "圆形区域",
+      "color": "#38bdf8"
+    },
+    "circle.range": {
+      "kind": "circle",
+      "base": "circle",
+      "label": "覆盖范围",
+      "color": "#0ea5e9"
+    },
+    "ellipse": {
+      "kind": "ellipse",
+      "label": "椭圆区域",
+      "color": "#a78bfa"
+    },
+    "sector": {
+      "kind": "sector",
+      "label": "扇形区域",
+      "color": "#fbbf24"
+    },
+    "cylinder": {
+      "kind": "cylinder",
+      "label": "圆柱体",
+      "color": "#22d3ee"
+    },
+    "cone": {
+      "kind": "cone",
+      "label": "圆锥体",
+      "color": "#fb923c"
+    }
+  },
+  "shapes": {
+    "point": {
+      "enabled": true,
+      "dimension": "both",
+      "fallback2d": "footprint",
+      "segments": 0,
+      "defaults": {}
+    },
+    "line": {
+      "enabled": true,
+      "dimension": "both",
+      "fallback2d": "footprint",
+      "segments": 0,
+      "defaults": {}
+    },
+    "polygon": {
+      "enabled": true,
+      "dimension": "both",
+      "fallback2d": "footprint",
+      "segments": 0,
+      "defaults": {}
+    },
+    "circle": {
+      "enabled": true,
+      "dimension": "both",
+      "fallback2d": "footprint",
+      "segments": 64,
+      "defaults": {
+        "radius": 50000
+      }
+    },
+    "ellipse": {
+      "enabled": true,
+      "dimension": "both",
+      "fallback2d": "footprint",
+      "segments": 64,
+      "defaults": {
+        "semiMajor": 80000,
+        "semiMinor": 40000,
+        "rotation": 0
+      }
+    },
+    "sector": {
+      "enabled": true,
+      "dimension": "both",
+      "fallback2d": "footprint",
+      "segments": 48,
+      "defaults": {
+        "radius": 60000,
+        "startAngle": 0,
+        "endAngle": 90
+      }
+    },
+    "cylinder": {
+      "enabled": true,
+      "dimension": "3d",
+      "fallback2d": "footprint",
+      "segments": 48,
+      "defaults": {
+        "radius": 5000,
+        "height": 20000,
+        "baseHeight": 0
+      }
+    },
+    "cone": {
+      "enabled": true,
+      "dimension": "3d",
+      "fallback2d": "footprint",
+      "segments": 48,
+      "defaults": {
+        "radius": 5000,
+        "height": 20000,
+        "baseHeight": 0
+      }
     }
   },
   "aliases": {

@@ -8,6 +8,7 @@ const SECTIONS = {
   users: { title: '用户与角色', subtitle: '账号、角色与知识库权限' },
   knowledge: { title: '知识库', subtitle: '文档管理、分段编辑与检索测试' },
   models: { title: '模型', subtitle: '语言模型、Embedding 配置与流量监控' },
+  plot: { title: '数字地球标绘', subtitle: '样式、形状、图标与 JSON 配置' },
   mcp: { title: 'MCP', subtitle: 'MCP Server 连接与工具状态' },
   skills: { title: '技能', subtitle: '本地与 Nacos 技能清单' },
   memory: { title: '记忆', subtitle: '当前用户的长期记忆条目' },
@@ -103,6 +104,10 @@ async function renderSection(section, force = false) {
     if (section === 'models') {
       const module = await import('./models.js');
       await module.renderModels(body);
+    }
+    if (section === 'plot') {
+      const module = await import('./plot-config.js');
+      await module.renderPlotConfig(body);
     }
     if (section === 'mcp') await renderMcp(body);
     if (section === 'skills') await renderSkills(body);
@@ -662,6 +667,12 @@ async function renderSettings(body) {
     ['稠密权重 / BM25 权重', `${settings.denseWeight} / ${settings.bm25Weight}`],
     ['topK / 候选数', `${settings.topK} / ${settings.candidateLimit}`],
     ['最小向量相似度', settings.minVectorSimilarity],
+    ['异步入库', settings.ingestAsync ? '已启用（单线程队列）' : '未启用（同步上传）'],
+    ['入库队列容量', `${settings.ingestQueueCapacity}`],
+    ['Embedding 批大小 / 单批 token', `${settings.embedBatchSize} 条 / ${settings.embedMaxTokensPerRequest}`],
+    ['Embedding 并发 / 读超时', `${settings.embedConcurrency} / ${settings.embedReadTimeoutMs}ms`],
+    ['Rerank 模型 / 请求格式', `${settings.rerankModel} / ${settings.rerankBodyStyle}`],
+    ['Rerank 地址', settings.rerankConfigured ? '已配置' : '未配置（检索自动跳过精排）'],
   ];
 
   body.innerHTML = `

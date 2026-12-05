@@ -10,14 +10,14 @@
 | 前端 `plot-styles.json` | 把 `style` id 解析成颜色/图标/虚线/标签样式 | 经纬度、城市解析、业务语义 |
 | 前端场景 | 按解析结果绘制 Cesium Entity / OpenLayers Feature | 决定有哪些 style |
 
-`MapCommand.protocol` 当前为 `agentchat.plot/v1`。旧命令没有该字段时按 v1 处理。
+`MapCommand.protocol` 当前为 `agentchat.plot/v2`。旧命令没有该字段或为 `v1` 时按 v1 处理；v2 新增圆/椭圆/扇形/圆柱/圆锥、带孔面、维度和高度/航向。
 
 ## 2. 命令结构
 
 ```json
 {
   "id": "m_xxx",
-  "protocol": "agentchat.plot/v1",
+  "protocol": "agentchat.plot/v2",
   "seq": 1,
   "type": "replace",
   "title": "东部新一线城市",
@@ -32,11 +32,15 @@
 ```
 
 - `type`：`replace` / `view` / `clear`。
-- `features[].kind`：`point` / `line` / `polygon`。
+- `features[].kind`：`point` / `line` / `polygon` / `circle` / `ellipse` / `sector` / `cylinder` / `cone`。
 - `features[].style`：前端样式 id，不是颜色。允许 `[a-z0-9][a-z0-9._-]{0,63}`；未知 id 前端回落 `point` / `line` / `polygon`。
-- 点：优先 `city`（后端城市库解析），也可 `lon`/`lat`。
+- 点：优先 `city`（后端城市库解析），也可 `lon`/`lat`；可选 `altitude`（米）、`heading`（0–360°，正北顺时针）。
 - 线：`cities` 按顺序解析，或直接 `coords`；`coords` 优先。
-- 面：`coords` 至少 3 点，后端自动闭合。
+- 面：`coords` 至少 3 点，后端自动闭合；`holes` 为内部孔洞环数组，最多 50 环。
+- `dimension`：`2d` / `3d` / `both`，缺省由前端 `shapes` 配置决定；3D-only 形状在 2D 按 `fallback2d` 画投影或跳过。
+- 圆/椭圆/扇形以 `lon`/`lat` 为中心：`radius`、`semiMajor`/`semiMinor`/`rotation`、`radius`/`startAngle`/`endAngle`。
+- 圆柱/圆锥：`radius`、`height`、`baseHeight`；圆锥也可给 `topRadius`。
+- 距离单位米，角度正北 0° 顺时针，坐标 WGS84；尺寸字段可省略，前端按 `shapes.defaults` 补默认。
 - 后端不再生成 `legend`；旧字段保留用于兼容，前端忽略。
 
 ## 3. 样式目录
@@ -94,7 +98,7 @@
 字段：
 
 - `base`：继承父样式，最多 5 层；子字段覆盖父字段。
-- `kind`：`point` / `line` / `polygon`。
+- `kind`：`point` / `line` / `polygon` / `circle` / `ellipse` / `sector` / `cylinder` / `cone`。
 - 点：`color`、`radius`、`strokeColor`、`strokeWidth`、`icon`、`iconSize`、`labelOffsetY`。
 - 线：`color`、`width`、`dash`（如 `[10,6]`）。
 - 面：`color`、`fillAlpha`、`width`。
@@ -125,7 +129,54 @@
 
 SVG 建议显式写 `width` / `height`（如 32），否则 Cesium 的 billboard 可能取不到固有尺寸；PNG/JPG 也可以直接使用。图标从坐标点向上绘制，标签会自动上移 `iconSize` 像素，避免盖住图标。
 
-## 4. 如何新增一个样式（只改前端）
+### 形状配置 `shapes`
+
+`plot-styles.json` 的 `shapes` 控制每种几何是否启用、默认 2D/3D、2D 回退方式和默认尺寸：
+
+```json
+"shapes": {
+  "circle": {
+    "enabled": true,
+    "dimension": "both",
+    "fallback2d": "footprint",
+    "segments": 64,
+    "defaults": { "radius": 50000 }
+  },
+  "cylinder": {
+    "enabled": true,
+    "dimension": "3d",
+    "fallback2d": "footprint",
+    "segments": 48,
+    "defaults": { "radius": 5000, "height": 20000, "baseHeight": 0 }
+  }
+}
+```
+
+| kind | 关键字段 | 2D 行为 |
+| --- | --- | --- |
+| `point` | `lon`/`lat`、`altitude`、`heading`、`city` | 图标/圆点 |
+| `line` | `coords` 或 `cities` | 线/虚线 |
+| `polygon` | `coords`、`holes` | 面/带孔面 |
+| `circle` | `lon`/`lat`、`radius` | 圆面 |
+| `ellipse` | `semiMajor`、`semiMinor`、`rotation` | 椭圆面 |
+| `sector` | `radius`、`startAngle`、`endAngle` | 扇形面 |
+| `cylinder` | `radius`、`height`、`baseHeight` | 3D 投影底面（可配 `skip`） |
+| `cone` | `radius`、`height`、`topRadius`、`baseHeight` | 3D 投影底面（可配 `skip`） |
+
+尺寸字段可省略，前端按 `shapes.defaults` 补默认；后端只校验“提供了但非法”的值。`dimension` 为 `2d` 的要素在 3D 模式跳过，`3d` 的要素在 2D 按 `fallback2d` 处理。
+
+## 4. 动态配置页
+
+管理控制台进入 `#/admin/plot`（左侧“数字地球”），可编辑：
+
+- 样式：新增/复制/删除、`kind`、继承 `base`、颜色、描边、虚线、图标、标签、模型提示。
+- 形状：8 种形状的启用、`dimension`、`fallback2d`、分段数、默认尺寸。
+- 图标库：上传/删除图片，复制 `/plot-images/...` 地址。
+- JSON：直接导入/导出、格式化和校验。
+
+保存通过 `PUT /api/admin/plot/config`（带 `version` 乐观锁）写入外部 `plot-config/plot-styles.json`；保存后通过 BroadcastChannel 通知已打开的地球窗口热重载，不需要重启 Java 或重新构建前端。远程访问管理接口需 `X-Admin-Token`；本机回环地址放行。
+
+## 5. 如何新增一个样式（只改前端）
 
 1. 在 `plot-styles.json` 的 `styles` 加一个 id，例如 `city.warning`。
 2. 可选：在 `plot-icons/` 放 `warning.svg`，填写 `icon: "warning.svg"`。
@@ -135,7 +186,7 @@ SVG 建议显式写 `width` / `height`（如 32），否则 Cesium 的 billboard
 
 改颜色/线型同理：改 JSON 后重新构建，或部署后直接替换 `/earth/plot-styles.json`（服务端对该文件 `no-cache`）。图标文件也可直接替换。
 
-## 5. 校验与构建
+## 6. 校验与构建
 
 ```bash
 cd earth-ui
@@ -147,10 +198,10 @@ npm run build
 
 校验失败不会阻断运行时：`loadPlotStyles` 会打印警告并回落到内置 `DEFAULT_CATALOG`。
 
-## 6. 兼容与边界
+## 7. 兼容与边界
 
 - 旧命令的 `primary/secondary/highlight/danger` 通过 `aliases` 映射。
 - 旧命令的 `legend` 被前端忽略，图例按实际要素重新生成。
 - 超过 500 要素、单要素 2000 点、总 10000 点、featuresJson 64KB、命令 256KB 时后端仍会拒绝/截断。
-- 3D 使用 Cesium `billboard`/`point`、`polyline`（可虚线）、`polygon`；2D 使用 OpenLayers `Icon`/`Circle`、`Stroke.lineDash`、`Fill`。
+- 3D 使用 Cesium `billboard`/`point`、`polyline`（可虚线）、`polygon`、`ellipse`、`cylinder`；扇形/带孔面用多边形环。2D 使用 OpenLayers `Icon`/`Circle`、`Stroke.lineDash`、`Fill`，圆/椭圆/扇形转为 Polygon，圆柱/圆锥按 `fallback2d` 画投影。
 - 3D 的 `polygon.outlineWidth` 在部分 WebGL 实现上会被忽略，这是 Cesium 限制；2D 边框正常。

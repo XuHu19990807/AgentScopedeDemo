@@ -134,6 +134,8 @@ export default {
       conversationId: null,
       unsubscribeMessage: null,
       toastTimer: null,
+      plotConfigChannel: null,
+      plotConfigHandler: null,
       linked: false,
       pendingSync: null,
       autoSwitching: false,
@@ -150,12 +152,17 @@ export default {
   },
   mounted () {
     this.unsubscribeMessage = onMessage(this.handleMessage)
+    this.bindPlotConfigChannel()
     this.bootstrap()
   },
   beforeDestroy () {
     if (this.unsubscribeMessage) {
       this.unsubscribeMessage()
       this.unsubscribeMessage = null
+    }
+    if (this.plotConfigChannel) {
+      try { this.plotConfigChannel.close() } catch (error) { /* ignore */ }
+      this.plotConfigChannel = null
     }
     bridgeClose()
     if (this.toastTimer) {
@@ -164,12 +171,46 @@ export default {
     }
   },
   methods: {
-    async bootstrap () {
+    bindPlotConfigChannel () {
+      if (typeof BroadcastChannel === 'undefined') return
       try {
-        await loadPlotStyles(this.config.plot.stylesUrl, {
+        this.plotConfigChannel = new BroadcastChannel('agentchat-plot-config-v1')
+        this.plotConfigHandler = () => {
+          this.reloadPlotStyles().then(() => {
+            this.refreshLegend()
+            this.renderToken += 1
+          })
+        }
+        this.plotConfigChannel.addEventListener('message', this.plotConfigHandler)
+      } catch (error) {
+        console.warn('[earth] 无法监听标绘配置更新：', error)
+      }
+    },
+
+    async reloadPlotStyles () {
+      try {
+        await loadPlotStyles('/api/plot/config', {
           iconBase: this.config.plot.iconBase,
           theme: this.theme
         })
+      } catch (error) {
+        console.warn('[earth] 重新加载标绘配置失败，继续使用当前配置：', error)
+      }
+    },
+
+    async bootstrap () {
+      try {
+        try {
+          await loadPlotStyles('/api/plot/config', {
+            iconBase: this.config.plot.iconBase,
+            theme: this.theme
+          })
+        } catch (error) {
+          await loadPlotStyles(this.config.plot.stylesUrl, {
+            iconBase: this.config.plot.iconBase,
+            theme: this.theme
+          })
+        }
         const result = await loadVendors(this.config)
         const capabilities = {
           cesium: !!(result && result.cesium),
@@ -584,6 +625,18 @@ export default {
         if (lat !== null) feature.lat = lat
         if (raw.coords !== undefined) feature.coords = raw.coords
         if (raw.coordinates !== undefined) feature.coordinates = raw.coordinates
+        if (raw.holes !== undefined) feature.holes = raw.holes
+        if (typeof raw.dimension === 'string') feature.dimension = raw.dimension
+
+        const numeric = [
+          'radius', 'semiMajor', 'semiMinor', 'rotation', 'startAngle', 'endAngle',
+          'innerRadius', 'altitude', 'height', 'baseHeight', 'topRadius', 'bottomRadius',
+          'heading'
+        ]
+        numeric.forEach(function (key) {
+          const value = finiteOrNull(raw[key])
+          if (value !== null) feature[key] = value
+        })
 
         out.push(feature)
       }

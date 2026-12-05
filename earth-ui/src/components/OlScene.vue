@@ -4,7 +4,8 @@
 
 <script>
 import { loadConfig } from '../utils/config'
-import { resolveFeatureStyle } from '../plot/style-catalog'
+import { resolveFeatureStyle, resolveDimension, getShapeConfig } from '../plot/style-catalog'
+import { circleRing, ellipseRing, sectorRings, shapeBbox } from '../plot/shapes'
 
 function finiteNumber (value) {
   return typeof value === 'number' && Number.isFinite(value)
@@ -72,8 +73,22 @@ function polygonRings (feature) {
   if (!Array.isArray(raw) || !raw.length) return []
 
   const nested = Array.isArray(raw[0]) && Array.isArray(raw[0][0])
-  const rings = nested ? raw.map(pairsFrom) : [pairsFrom(raw)]
-  return rings.filter(function (ring) { return ring.length >= 3 })
+  const rings = (nested ? raw.map(pairsFrom) : [pairsFrom(raw)])
+    .filter(function (ring) { return ring.length >= 3 })
+  const holes = Array.isArray(feature.holes)
+    ? feature.holes.map(pairsFrom).filter(function (ring) { return ring.length >= 3 })
+    : []
+  return rings.concat(holes)
+}
+
+function canonicalKind (kind) {
+  if (kind === 'polyline') return 'line'
+  if (kind === 'label') return 'point'
+  return kind
+}
+
+function dimensionOf (feature, kind) {
+  return resolveDimension(Object.assign({}, feature, { kind: canonicalKind(kind) }))
 }
 
 function normalizeKind (feature) {
@@ -82,6 +97,8 @@ function normalizeKind (feature) {
   if (raw === 'label') return 'label'
   if (raw === 'polyline' || raw === 'line' || raw === 'route') return 'polyline'
   if (raw === 'polygon' || raw === 'area') return 'polygon'
+  if (raw === 'circle' || raw === 'ellipse' || raw === 'sector' ||
+      raw === 'cylinder' || raw === 'cone') return raw
 
   if (pointOf(feature)) return 'point'
   const rawCoords = feature.coords !== undefined ? feature.coords : feature.coordinates
@@ -437,16 +454,23 @@ export default {
         usedIds[uniqueId] = true
 
         try {
-          const geometry = this.buildGeometry(raw, kind)
+          const shapeConfig = getShapeConfig(canonicalKind(kind))
+          const solid = kind === 'cylinder' || kind === 'cone'
+          const footprint = solid && dimensionOf(raw, kind) === '3d' &&
+            String(shapeConfig.fallback2d || 'footprint') !== 'skip'
+          if (solid && dimensionOf(raw, kind) === '3d' && !footprint) continue
+
+          const geometry = this.buildGeometry(raw, kind, footprint)
           if (!geometry) continue
 
           const feature = new ol.Feature({ geometry: geometry })
           feature.setId(uniqueId)
-          feature.set('name', typeof raw.name === 'string' ? raw.name : '')
+          const name = typeof raw.name === 'string' ? raw.name : ''
+          feature.set('name', footprint && name ? name + '（3D 投影）' : name)
           feature.set('kind', kind)
           feature.set('city', typeof raw.city === 'string' ? raw.city : '')
           feature.set('styleKey', String(raw.style || raw.styleKey || 'default').toLowerCase())
-          feature.setStyle(this.buildStyle(feature, kind, raw))
+          feature.setStyle(this.buildStyle(feature, kind, raw, footprint))
           this.source.addFeature(feature)
         } catch (error) {
           console.warn('[earth] 2D 要素渲染失败：' + uniqueId, error)
@@ -454,11 +478,11 @@ export default {
       }
     },
 
-    buildGeometry (raw, kind) {
+    buildGeometry (raw, kind, footprint) {
       const ol = this.ol
+      const point = pointOf(raw)
 
       if (kind === 'point' || kind === 'label') {
-        const point = pointOf(raw)
         return point ? new ol.geom.Point(point) : null
       }
 
@@ -473,6 +497,47 @@ export default {
         if (!rings.length) return null
         // 外环 + 内环（洞）；OL 会自动闭合未闭合的环。
         return new ol.geom.Polygon(rings)
+      }
+
+      if (!point) return null
+      const shapeConfig = getShapeConfig(canonicalKind(kind))
+      const defaults = shapeConfig.defaults || {}
+      const segments = shapeConfig.segments || 64
+
+      if (kind === 'circle') {
+        const radius = Number(raw.radius || defaults.radius)
+        if (!(radius > 0)) return null
+        return new ol.geom.Polygon([circleRing(point[0], point[1], radius, segments)])
+      }
+
+      if (kind === 'ellipse') {
+        const semiMajor = Number(raw.semiMajor || defaults.semiMajor)
+        const semiMinor = Number(raw.semiMinor || defaults.semiMinor)
+        if (!(semiMajor > 0) || !(semiMinor > 0)) return null
+        return new ol.geom.Polygon([ellipseRing(
+          point[0], point[1], semiMajor, semiMinor,
+          Number(raw.rotation || 0), segments
+        )])
+      }
+
+      if (kind === 'sector') {
+        const radius = Number(raw.radius || defaults.radius)
+        if (!(radius > 0)) return null
+        const rings = sectorRings({
+          lon: point[0],
+          lat: point[1],
+          radius: radius,
+          startAngle: raw.startAngle != null ? Number(raw.startAngle) : Number(defaults.startAngle),
+          endAngle: raw.endAngle != null ? Number(raw.endAngle) : Number(defaults.endAngle),
+          innerRadius: Number(raw.innerRadius || 0)
+        }, shapeConfig.segments || 48)
+        return new ol.geom.Polygon(rings)
+      }
+
+      if (kind === 'cylinder' || kind === 'cone') {
+        const radius = Number(raw.bottomRadius || raw.radius || defaults.radius)
+        if (!(radius > 0)) return null
+        return new ol.geom.Polygon([circleRing(point[0], point[1], radius, segments)])
       }
 
       return null
@@ -545,18 +610,36 @@ export default {
         })
       }
 
-      if (kind === 'polygon') {
+      if (kind === 'polygon' || kind === 'circle' || kind === 'ellipse' ||
+          kind === 'sector' || kind === 'cylinder' || kind === 'cone') {
         const alpha = Number(style.fillAlpha)
-        return new ol.style.Style({
+        const options = {
           zIndex: zIndex,
           fill: new ol.style.Fill({
             color: hexToRgba(style.color, Number.isFinite(alpha) ? alpha : 0.18)
           }),
           stroke: new ol.style.Stroke({
             color: color,
-            width: (Number(style.width) || 2) + (selected ? 1.5 : 0)
+            width: (Number(style.width) || 2) + (selected ? 1.5 : 0),
+            lineDash: Array.isArray(style.dash) && style.dash.length >= 2
+              ? style.dash.map(Number)
+              : undefined
           })
-        })
+        }
+        const name = feature.get('name')
+        if (name) {
+          options.text = new ol.style.Text({
+            text: name,
+            font: '13px "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif',
+            fill: new ol.style.Fill({ color: style.labelColor || colors.labelFill }),
+            stroke: new ol.style.Stroke({ color: colors.labelOutline, width: 3 }),
+            backgroundFill: new ol.style.Fill({ color: style.labelBackground || colors.labelBackground }),
+            padding: [3, 6, 3, 6],
+            overflow: true,
+            textAlign: 'center'
+          })
+        }
+        return new ol.style.Style(options)
       }
 
       return undefined
@@ -676,6 +759,13 @@ export default {
           polygonRings(raw).forEach(function (ring) {
             ring.forEach(push)
           })
+        } else if (kind === 'circle' || kind === 'ellipse' || kind === 'sector' ||
+                   kind === 'cylinder' || kind === 'cone') {
+          const box = shapeBbox(Object.assign({}, raw, { kind: canonicalKind(kind) }), getShapeConfig(canonicalKind(kind)))
+          if (box) {
+            push([box.west, box.south])
+            push([box.east, box.north])
+          }
         }
       })
 

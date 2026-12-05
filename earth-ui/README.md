@@ -278,6 +278,13 @@ map-assets/
 - 新增样式：在 `styles` 里加 id，并让后端/模型使用该 id；后端不加白名单
 - 校验：`npm run validate:styles`；详细字段见 `../docs/plot-protocol.md`
 
+### 新形状与动态配置
+
+- 支持 `point` / `line` / `polygon` / `circle` / `ellipse` / `sector` / `cylinder` / `cone`；`polygon` 可带 `holes`。
+- 形状默认值、2D/3D 维度和 2D 回退方式在 `plot-styles.json` 的 `shapes` 中配置；尺寸字段可省略。
+- 管理控制台 `#/admin/plot` 可在线编辑样式、形状、图标和 JSON；保存后地球窗口通过 `BroadcastChannel('agentchat-plot-config-v1')` 热重载，无需重新构建。
+- 新增一种“全新几何类型”仍需改 `src/plot/shapes.js` 和场景组件；新增业务样式/图标/颜色不需要改 Java。
+
 `view` 支持：
 
 - `fit: true`：按当前要素范围自适应；单点使用固定高度/缩放

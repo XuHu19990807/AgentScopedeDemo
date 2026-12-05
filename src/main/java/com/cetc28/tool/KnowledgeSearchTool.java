@@ -2,6 +2,7 @@ package com.cetc28.tool;
 
 import com.cetc28.identity.KnowledgeScopeService;
 import com.cetc28.rag.ChunkView;
+import com.cetc28.rag.CitationCollector;
 import com.cetc28.rag.KnowledgeBaseService;
 import com.cetc28.rag.KnowledgeRetriever;
 import com.cetc28.rag.RetrievalResult;
@@ -59,6 +60,7 @@ public class KnowledgeSearchTool {
                     + "请如实告知用户知识库缺少该信息，不要编造。";
         }
 
+        CitationCollector collector = collectorOf(context);
         int limit = topK <= 0 ? 5 : Math.min(topK, 10);
         StringBuilder sb = new StringBuilder("知识库检索结果（query=").append(query)
                 .append("，命中 ").append(result.hits().size()).append(" 条，耗时 ")
@@ -69,13 +71,17 @@ public class KnowledgeSearchTool {
         int index = 0;
         for (RetrievalResult.Hit hit : result.hits()) {
             if (index >= limit) break;
-            String id = "K" + (++index);
+            String location = hit.location() == null ? "" : hit.location();
+            String id = collector == null
+                    ? "K" + (++index)
+                    : collector.add(hit.chunkId(), hit.filename(), location, hit.score(),
+                            hit.content() == null ? "" : hit.content());
             sb.append("\n\n[").append(id).append("] 来源: ")
                     .append(hit.filename() == null || hit.filename().isBlank() ? "未命名文件" : hit.filename());
-            String location = hit.location();
             if (!location.isBlank()) sb.append(" · ").append(location);
             sb.append(String.format("（相关度 %.2f，chunk=%s）", hit.score(), hit.chunkId()));
             sb.append('\n').append(hit.content() == null ? "" : hit.content().trim());
+            index++;
         }
         sb.append("\n\n引用规则：只依据以上片段作答，句末标注 [K1] 这样的编号；"
                 + "片段不足时直接说明「知识库中没有足够的信息」。");
@@ -93,7 +99,15 @@ public class KnowledgeSearchTool {
         if (!knowledgeScopeService.canRead(userIdOf(context), hit.effectiveDomain())) {
             return "无权访问该文本块：它所属的知识域不在当前账号的授权范围内。";
         }
-        return "来源: " + (hit.filename() == null ? "未知" : hit.filename())
+        CitationCollector collector = collectorOf(context);
+        String citationPrefix = "";
+        if (collector != null) {
+            String location = (hit.headingPath() == null || hit.headingPath().isBlank())
+                    ? "" : hit.headingPath();
+            String id = collector.add(chunkId.trim(), hit.filename(), location, 0.0, hit.content());
+            citationPrefix = "[" + id + "] ";
+        }
+        return citationPrefix + "来源: " + (hit.filename() == null ? "未知" : hit.filename())
                 + (hit.headingPath() == null || hit.headingPath().isBlank() ? "" : " · " + hit.headingPath())
                 + (hit.lineStart() > 0 ? " · 第 " + hit.lineStart() + "-" + hit.lineEnd() + " 行" : "")
                 + "\n\n" + hit.content();
@@ -109,10 +123,10 @@ public class KnowledgeSearchTool {
         KnowledgeBaseService.KnowledgeStats stats = knowledgeBaseService.stats();
         List<KnowledgeBaseService.FileMeta> allFiles = knowledgeBaseService.listUploadedFiles();
         List<KnowledgeBaseService.FileMeta> files = scope.admin() ? allFiles : filterByDomains(allFiles, scope.domains());
+        int visibleChunks = files.stream().mapToInt(KnowledgeBaseService.FileMeta::chunkCount).sum();
         StringBuilder sb = new StringBuilder("知识库概况：")
                 .append(files.size()).append(" 个文件，")
-                .append(stats.chunks()).append(" 个文本块，")
-                .append(stats.vectors() + " 个已生成向量")
+                .append(visibleChunks).append(" 个文本块")
                 .append("；向量检索").append(stats.vectorReady() ? "可用" : "不可用（仅全文检索）");
         if (!scope.admin()) {
             sb.append("（仅统计当前账号可访问的知识域）");
@@ -142,5 +156,9 @@ public class KnowledgeSearchTool {
 
     private static String userIdOf(RuntimeContext context) {
         return context == null ? null : context.getUserId();
+    }
+
+    private static CitationCollector collectorOf(RuntimeContext context) {
+        return context == null ? null : context.get(CitationCollector.KEY, CitationCollector.class);
     }
 }

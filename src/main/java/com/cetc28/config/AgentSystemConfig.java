@@ -12,6 +12,7 @@ import com.cetc28.skill.NacosSkillRepository;
 import com.cetc28.tool.DocumentOutputTool;
 import com.cetc28.tool.ExternalApiTool;
 import com.cetc28.tool.FileAnalysisTool;
+import com.cetc28.tool.MapStyleTool;
 import com.cetc28.tool.MapTool;
 import com.cetc28.tool.NetworkPlanTool;
 import com.cetc28.tool.SchemeQueryTool;
@@ -79,6 +80,9 @@ public class AgentSystemConfig {
 
     @Autowired
     private MapTool mapTool;
+
+    @Autowired
+    private MapStyleTool mapStyleTool;
 
     @Autowired
     private DispatchAgentsTool dispatchAgentsTool;
@@ -289,10 +293,12 @@ public class AgentSystemConfig {
         registerMcpClients(knowledge);
         groups.put(AgentBase.ToolGroup.KNOWLEDGE, knowledge);
 
-        // ORCHESTRATOR: 暴露地图三件套 + dispatch_agents。
-        // 统筹 Agent 本身不查资料，但用户直接说“在地图上标出…”时可以直接上图。
+        // ORCHESTRATOR: 与 chat 相同的基础工具 + MCP，再加 dispatch_agents。
+        // 统筹 Agent 可直接回答/直接调工具，复杂任务才派子智能体；
+        // 知识检索与文件分析仍只留在 KNOWLEDGE / FILE 组，保持隔离契约。
         Toolkit orchestrator = new Toolkit();
-        orchestrator.registerTool(mapTool);
+        registerCommonTools(orchestrator);
+        registerMcpClients(orchestrator);
         orchestrator.registerAgentTool(dispatchAgentsTool);
         groups.put(AgentBase.ToolGroup.ORCHESTRATOR, orchestrator);
 
@@ -311,6 +317,7 @@ public class AgentSystemConfig {
         toolkit.registerTool(timeTool);
         toolkit.registerTool(documentOutputTool);
         toolkit.registerTool(mapTool);
+        toolkit.registerTool(mapStyleTool);
     }
 
     /**

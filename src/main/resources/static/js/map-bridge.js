@@ -14,7 +14,7 @@ const CHANNEL_NAME = 'agentchat-earth-v1';
 const CHAT_ID_KEY_PREFIX = 'agentchat.earthChatId:';
 const EARTH_URL = '/earth/index.html';
 // 地球静态资源更新后改这个值：已打开的地球窗口会在下次点击时自动重载到新构建。
-const EARTH_BUILD = 'plot-v1a';
+const EARTH_BUILD = 'shape-v3';
 
 /** 地球会话按用户隔离：同一浏览器切换账号不会复用上一个用户的地球会话。 */
 function chatIdKey() {

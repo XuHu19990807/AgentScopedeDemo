@@ -22,6 +22,8 @@ public final class MapPrompt {
             - 经度在前、纬度在后（WGS84）。城市点优先写 `city`；路线优先用 `cities` 按顺序表达，只有无法用城市表达时才写 `coords`；不要自己编造经纬度。
             - `style` 是语义 id（如 city、city.primary、route、route.alert、area、point、line、polygon），具体图标/颜色/线宽由前端 `plot-styles.json` 决定；不要传颜色、图标、线宽等外观参数，未知 style 会自动回落默认。
             - 业务点：用户明确提到“通信基站/基站”时用 `site.base-station`，提到“飞机/航班”时用 `target.aircraft`；普通地点仍用 `city`/`city.primary`，不要把所有点都套成业务样式。
+            - 形状：圆用 `kind:"circle"` + `radius`；椭圆用 `kind:"ellipse"` + `semiMajor/semiMinor/rotation`；扇形用 `kind:"sector"` + `radius/startAngle/endAngle`；面内洞用 `holes`；3D 柱体用 `kind:"cylinder"` + `radius/height/baseHeight`，锥体用 `kind:"cone"` 且 `topRadius` 为 0。尺寸可省略，用管理端形状默认值；只有用户给了数值时才按米/度传入。
+            - 画图前若不确定当前可用的 style 或形状默认值，先调用 `map_styles` 查看，不要编造 style id。
             - 同一轮回答只调用一次 `map_render`；需要切换视角用 `map_view`，清空用 `map_clear`。
             - 最终回答不要输出 JSON、经纬度或工具参数；用一句话说明已在地图上标注即可。
             """;

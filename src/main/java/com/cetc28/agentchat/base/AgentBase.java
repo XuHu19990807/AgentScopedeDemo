@@ -420,6 +420,54 @@ public abstract class AgentBase {
         return response != null ? response.getTextContent() : "";
     }
 
+    /**
+     * worker 专用流式执行入口：使用会话选择的模型变体，边执行边把工具/用量事件
+     * 转交给调用方，最后返回聚合后的文本。
+     *
+     * <p>编排场景必须用这个入口而不是 {@link #process}：非流式调用既无法把
+     * worker 的工具进度回传主 SSE 流，也无法让 worker 使用会话级模型。
+     */
+    public String processStreaming(String userMessage, String userId, String sessionId,
+                                   String context, Map<String, Object> attributes,
+                                   String modelProfileId, Duration timeout,
+                                   java.util.function.Consumer<StreamEvent> forward) throws Exception {
+        HarnessAgent target = variant(modelProfileId);
+        StringBuilder output = new StringBuilder();
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Flux<StreamEvent> flux = processRichStreamWithContext(
+                target, userMessage, userId, sessionId, context, attributes);
+        flux.doOnNext(event -> {
+                    if ("text".equals(event.type())) {
+                        String delta = textDelta(event.data());
+                        if (!delta.isEmpty()) output.append(delta);
+                    }
+                    if (forward != null) {
+                        try {
+                            forward.accept(event);
+                        } catch (Exception e) {
+                            log.debug("worker event forward failed: {}", e.getMessage());
+                        }
+                    }
+                })
+                .doOnError(failure::set)
+                .blockLast(timeout);
+        Throwable error = failure.get();
+        if (error != null) {
+            if (error instanceof RuntimeException runtime) throw runtime;
+            throw new IllegalStateException(error.getMessage(), error);
+        }
+        return output.toString();
+    }
+
+    private static String textDelta(Object data) {
+        if (data instanceof Map<?, ?> map) {
+            Object delta = map.get("delta");
+            return delta == null ? "" : delta.toString();
+        }
+        return "";
+    }
+
     public Flux<StreamEvent> processRichStream(String userMessage, String userId, String sessionId) {
         return processRichStreamWithContext(userMessage, userId, sessionId, null);
     }

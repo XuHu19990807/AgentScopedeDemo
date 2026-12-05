@@ -5,8 +5,21 @@
  * 和 public/plot-icons/，Java 不需要重新编译。
  */
 
-const KINDS = ['point', 'line', 'polygon']
+const KINDS = ['point', 'line', 'polygon', 'circle', 'ellipse', 'sector', 'cylinder', 'cone']
+const SURFACE_KINDS = ['circle', 'ellipse', 'sector']
+const SOLID_KINDS = ['cylinder', 'cone']
 const MAX_INHERIT_DEPTH = 5
+
+export const DEFAULT_SHAPES = {
+  point: { enabled: true, dimension: 'both', fallback2d: 'footprint', segments: 0, defaults: {} },
+  line: { enabled: true, dimension: 'both', fallback2d: 'footprint', segments: 0, defaults: {} },
+  polygon: { enabled: true, dimension: 'both', fallback2d: 'footprint', segments: 0, defaults: {} },
+  circle: { enabled: true, dimension: 'both', fallback2d: 'footprint', segments: 64, defaults: { radius: 50000 } },
+  ellipse: { enabled: true, dimension: 'both', fallback2d: 'footprint', segments: 64, defaults: { semiMajor: 80000, semiMinor: 40000, rotation: 0 } },
+  sector: { enabled: true, dimension: 'both', fallback2d: 'footprint', segments: 48, defaults: { radius: 60000, startAngle: 0, endAngle: 90 } },
+  cylinder: { enabled: true, dimension: '3d', fallback2d: 'footprint', segments: 48, defaults: { radius: 5000, height: 20000, baseHeight: 0 } },
+  cone: { enabled: true, dimension: '3d', fallback2d: 'footprint', segments: 48, defaults: { radius: 5000, height: 20000, baseHeight: 0 } }
+}
 
 export const DEFAULT_CATALOG = {
   version: 1,
@@ -34,7 +47,12 @@ export const DEFAULT_CATALOG = {
       dash: null,
       labelColor: '#e2e8f0',
       labelBackground: 'rgba(15,23,42,.78)'
-    }
+    },
+    circle: { color: '#38bdf8', fillAlpha: 0.16, width: 2, dash: null },
+    ellipse: { color: '#a78bfa', fillAlpha: 0.16, width: 2, dash: null },
+    sector: { color: '#fbbf24', fillAlpha: 0.2, width: 2, dash: null },
+    cylinder: { color: '#22d3ee', fillAlpha: 0.3, width: 2, dash: null },
+    cone: { color: '#fb923c', fillAlpha: 0.3, width: 2, dash: null }
   },
   themes: {
     dark: { labelColor: '#e2e8f0', labelBackground: 'rgba(15,23,42,.78)' },
@@ -44,8 +62,14 @@ export const DEFAULT_CATALOG = {
   styles: {
     point: { kind: 'point', label: '标注点' },
     line: { kind: 'line', label: '线' },
-    polygon: { kind: 'polygon', label: '面' }
+    polygon: { kind: 'polygon', label: '面' },
+    circle: { kind: 'circle', label: '圆形区域' },
+    ellipse: { kind: 'ellipse', label: '椭圆区域' },
+    sector: { kind: 'sector', label: '扇形区域' },
+    cylinder: { kind: 'cylinder', label: '圆柱体' },
+    cone: { kind: 'cone', label: '圆锥体' }
   },
+  shapes: DEFAULT_SHAPES,
   aliases: {
     default: 'point',
     primary: 'point',
@@ -127,6 +151,31 @@ export function configurePlotStyles (nextCatalog, nextOptions) {
 
 export function getPlotCatalog () {
   return catalog
+}
+
+/** 形状配置；配置里缺的字段用内置默认补齐。 */
+export function getShapeConfig (kind) {
+  const configured = (catalog && catalog.shapes && catalog.shapes[kind]) || {}
+  const fallback = DEFAULT_SHAPES[kind] || DEFAULT_SHAPES.point
+  return mergeStyle(mergeStyle({}, fallback), configured)
+}
+
+export function shapeDefaults (kind) {
+  return getShapeConfig(kind).defaults || {}
+}
+
+export function resolveDimension (feature) {
+  const raw = feature && typeof feature.dimension === 'string' ? feature.dimension : ''
+  if (raw === '2d' || raw === '3d' || raw === 'both') return raw
+  return getShapeConfig(feature && feature.kind).dimension || 'both'
+}
+
+export function isSolidKind (kind) {
+  return SOLID_KINDS.indexOf(kind) >= 0
+}
+
+export function isSurfaceShape (kind) {
+  return SURFACE_KINDS.indexOf(kind) >= 0
 }
 
 export function plotIconUrl (file) {
@@ -217,6 +266,26 @@ export function validatePlotStyles (input) {
       errors.push('样式 ' + id + ' 的 dash 必须是两个正数')
     }
   })
+  if (input.shapes !== undefined) {
+    if (!isObject(input.shapes)) {
+      errors.push('shapes 必须是对象')
+    } else {
+      Object.keys(input.shapes).forEach((kind) => {
+        if (KINDS.indexOf(kind) < 0) errors.push('未知形状：' + kind)
+        const shape = input.shapes[kind]
+        if (!isObject(shape)) {
+          errors.push('shapes.' + kind + ' 必须是对象')
+          return
+        }
+        if (shape.dimension && ['2d', '3d', 'both'].indexOf(shape.dimension) < 0) {
+          errors.push('形状 ' + kind + ' 的 dimension 非法')
+        }
+        if (shape.fallback2d && ['footprint', 'skip'].indexOf(shape.fallback2d) < 0) {
+          errors.push('形状 ' + kind + ' 的 fallback2d 非法')
+        }
+      })
+    }
+  }
   return errors
 }
 
@@ -226,9 +295,12 @@ export async function loadPlotStyles (url, nextOptions) {
   try {
     const response = await fetch(target, { cache: 'no-cache' })
     if (!response.ok) throw new Error('HTTP ' + response.status)
-    const data = await response.json()
+    const payload = await response.json()
+    // /api/plot/config 返回 {version,updatedAt,config}；静态文件直接是配置本身。
+    const data = payload && isObject(payload.config) ? payload.config : payload
     const errors = validatePlotStyles(data)
     if (errors.length) console.warn('[plot] 样式表校验有警告：' + errors.join('；'))
+    if (!isObject(data.shapes)) data.shapes = clone(DEFAULT_SHAPES)
     configurePlotStyles(data)
     return data
   } catch (error) {
@@ -240,11 +312,17 @@ export async function loadPlotStyles (url, nextOptions) {
 
 export default {
   DEFAULT_CATALOG,
+  DEFAULT_SHAPES,
   configurePlotStyles,
   loadPlotStyles,
   resolveFeatureStyle,
   buildLegend,
   plotIconUrl,
   resolveStyleId,
+  getShapeConfig,
+  shapeDefaults,
+  resolveDimension,
+  isSolidKind,
+  isSurfaceShape,
   validatePlotStyles
 }

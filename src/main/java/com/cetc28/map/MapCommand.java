@@ -30,7 +30,7 @@ public class MapCommand {
     public static final String TYPE_CLEAR = "clear";
 
     /** 前后端共享的标绘协议版本；前端可据此做兼容，缺失时按 v1 处理。 */
-    public static final String PROTOCOL = "agentchat.plot/v1";
+    public static final String PROTOCOL = "agentchat.plot/v2";
 
     private String id;
 

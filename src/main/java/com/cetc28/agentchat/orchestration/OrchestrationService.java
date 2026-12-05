@@ -4,6 +4,7 @@ import com.cetc28.agentchat.base.AgentBase;
 import com.cetc28.agentchat.base.AgentRegistry;
 import com.cetc28.agentchat.middleware.ContextInjectionMiddleware;
 import com.cetc28.dto.StreamEvent;
+import com.cetc28.rag.CitationCollector;
 import io.agentscope.harness.agent.HarnessAgent;
 import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
@@ -22,6 +23,12 @@ import java.util.Map;
 @Service
 public class OrchestrationService {
 
+    /** orchestrator / worker 共享属性：会话级模型配置 id。 */
+    public static final String ATTR_MODEL_PROFILE = "agentchat.modelProfileId";
+
+    /** orchestrator / worker 共享属性：前端并行开关的默认值。 */
+    public static final String ATTR_PARALLEL = "agentchat.parallel";
+
     private final AgentRegistry registry;
 
     public OrchestrationService(AgentRegistry registry) {
@@ -38,12 +45,19 @@ public class OrchestrationService {
         return stream(userInput, userId, conversationId, context, null);
     }
 
-    /**
-     * @param modelProfileId 会话级模型配置 id；非空时 orchestrator 使用该模型，worker 仍按各自 Agent
-     *                       的模型映射（agentProfiles）执行。
-     */
     public Flux<StreamEvent> stream(String userInput, String userId, String conversationId,
                                     String context, String modelProfileId) {
+        return stream(userInput, userId, conversationId, context, modelProfileId, true, null);
+    }
+
+    /**
+     * @param modelProfileId 会话级模型配置 id；非空时 orchestrator 与全部 worker 都使用该模型。
+     * @param parallel       前端并行开关的默认值；dispatch_agents 的显式入参优先。
+     * @param citationCollector 本次回答的引用收集器，worker 命中的片段会合并回主消息。
+     */
+    public Flux<StreamEvent> stream(String userInput, String userId, String conversationId,
+                                    String context, String modelProfileId,
+                                    boolean parallel, CitationCollector citationCollector) {
         AgentBase orchestrator = registry.getAgent("orchestrator")
                 .orElseThrow(() -> new IllegalStateException("orchestrator 未注册"));
         HarnessAgent target = orchestrator.variant(modelProfileId);
@@ -53,6 +67,13 @@ public class OrchestrationService {
 
             Map<String, Object> attributes = new HashMap<>();
             attributes.put(RunEventSink.KEY, sink);
+            attributes.put(ATTR_PARALLEL, parallel);
+            if (modelProfileId != null && !modelProfileId.isBlank()) {
+                attributes.put(ATTR_MODEL_PROFILE, modelProfileId);
+            }
+            if (citationCollector != null) {
+                attributes.put(CitationCollector.KEY, citationCollector);
+            }
             if (context != null && !context.isBlank()) {
                 attributes.put(ContextInjectionMiddleware.CONTEXT_KEY, context);
             }
