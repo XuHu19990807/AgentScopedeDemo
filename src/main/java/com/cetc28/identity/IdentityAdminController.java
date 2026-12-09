@@ -50,6 +50,9 @@ public class IdentityAdminController {
     public record RoleRequest(String code, String name, String description) {
     }
 
+    public record DomainRequest(String domain, String name, String description) {
+    }
+
     /* ---------------- 用户 ---------------- */
 
     @GetMapping("/users")
@@ -57,6 +60,11 @@ public class IdentityAdminController {
                                          @RequestParam(defaultValue = "50") int limit,
                                          @RequestParam(defaultValue = "0") int offset) {
         return service.listUsers(query, limit, offset);
+    }
+
+    @GetMapping("/users/{userId}")
+    public Map<String, Object> user(@PathVariable String userId) {
+        return service.userView(userId);
     }
 
     @PostMapping("/users")
@@ -145,9 +153,27 @@ public class IdentityAdminController {
         return service.listDomains();
     }
 
+    @PostMapping("/domains")
+    public Map<String, Object> createDomain(@RequestBody DomainRequest body, HttpServletRequest request) {
+        return service.createDomain(body.domain(), body.name(), body.description(), actor(request));
+    }
+
+    @PatchMapping("/domains/{domain}")
+    public Map<String, Object> updateDomain(@PathVariable String domain, @RequestBody DomainRequest body,
+                                            HttpServletRequest request) {
+        return service.updateDomain(domain, body.name(), body.description(), actor(request));
+    }
+
+    @DeleteMapping("/domains/{domain}")
+    public Map<String, Object> deleteDomain(@PathVariable String domain, HttpServletRequest request) {
+        service.deleteDomain(domain, actor(request));
+        return Map.of("success", true);
+    }
+
     @GetMapping("/audit")
-    public List<AuditEntry> audit(@RequestParam(defaultValue = "100") int limit) {
-        return service.listAudit(limit);
+    public Map<String, Object> audit(@RequestParam(defaultValue = "20") int limit,
+                                     @RequestParam(defaultValue = "0") int offset) {
+        return service.listAudit(limit, offset);
     }
 
     private static String actor(HttpServletRequest request) {

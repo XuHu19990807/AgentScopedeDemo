@@ -610,7 +610,13 @@ body.console-open { overflow: hidden; }
 }
 .kb-doc-retry:hover { color: var(--text); border-color: var(--accent); }
 .kb-doc-retry:disabled { opacity: 0.5; cursor: default; }
-/* ---------------- Êı×ÖµØÇò±ê»æÅäÖÃ ---------------- */
+.kb-processing-hint {
+  margin: 0 0 12px; padding: 8px 12px; border-radius: var(--radius-sm);
+  background: var(--accent-soft); color: var(--accent); font-size: 12px; line-height: 1.6;
+}
+.kb-processing-hint.failed { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+.kb-processing-hint.stale { margin: 0 0 10px; background: var(--bg-soft); color: var(--text-2); }
+/* ---------------- æ•°å­—åœ°çƒæ ‡ç»˜é…ç½® ---------------- */
 .plot-admin { display: flex; flex-direction: column; gap: 14px; }
 .plot-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .plot-meta { display: flex; align-items: baseline; gap: 10px; color: var(--text-3); font-size: 12px; }

@@ -218,6 +218,21 @@ public class UserProfileService {
         }
     }
 
+    /** 删除账号时清理该用户的画像与长期记忆（DM + Redis）。 */
+    public void deleteAll(String userId) {
+        if (userId == null || userId.isBlank()) return;
+        try {
+            profiles.deleteByUser(userId);
+        } catch (DataAccessException e) {
+            log.warn("删除用户画像失败 user={}: {}", userId, e.getMessage());
+        }
+        try {
+            memoryService.clear(userId);
+        } catch (RuntimeException e) {
+            log.warn("清理用户长期记忆失败 user={}: {}", userId, e.getMessage());
+        }
+    }
+
     /* ---------------- 查询 ---------------- */
 
     public Map<String, Object> profileOf(String userId) {

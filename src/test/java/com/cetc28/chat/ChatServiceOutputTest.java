@@ -64,6 +64,8 @@ class ChatServiceOutputTest {
     @Mock
     private com.cetc28.modelconfig.ModelRuntime modelRuntime;
     @Mock
+    private com.cetc28.ops.service.OpsChatContext opsChatContext;
+    @Mock
     private ScheduledExecutorService scheduler;
 
     private ChatService service;
@@ -73,7 +75,7 @@ class ChatServiceOutputTest {
         service = new ChatService(agentRegistry, store, runRegistry, publisher, coordinationService,
                 memoryService, fileService, fileContextBuilder, generatedFileService, outputRegistry,
                 knowledgeRetriever, knowledgeScopeService, userProfileService,
-                ragContextBuilder, new com.cetc28.rag.RagProperties(), modelRuntime, scheduler);
+                ragContextBuilder, new com.cetc28.rag.RagProperties(), modelRuntime, opsChatContext, scheduler);
         ReflectionTestUtils.setField(service, "exportFallbackEnabled", true);
     }
 

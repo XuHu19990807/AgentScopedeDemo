@@ -1,10 +1,70 @@
 # AgentChat v2
 
-基于 **AgentScope Java 2.0** 的多智能体对话平台。v2 是对 `AgentChat` 的重建版本：保留原有 9 个 Agent、RAG、附件分析、MCP、技能库、Nacos 提示词与 SSE 前端，同时把会话状态、上下文注入、多智能体编排重新收敛到 AgentScope 2.0 的官方扩展点上。
+基于 **AgentScope Java 2.0** 的多智能体对话平台。v2 是对 `AgentChat` 的重建版本：保留原有 9 个 Agent，并新增后台运维诊断 Agent（`ops`，共 10 个），RAG、附件分析、MCP、技能库、Nacos 提示词与 SSE 前端保持可用，同时把会话状态、上下文注入、多智能体编排重新收敛到 AgentScope 2.0 的官方扩展点上。
 
 - 技术栈：Java 17、Spring Boot 3.5.0、AgentScope 2.0.5（core / harness / openai extension / rag-simple）、Milvus 3.0（知识库向量 + BM25）、Redis Stack（会话状态 / 记忆 / 文件元数据）、Nacos（可选）、MCP Java SDK
 - 默认端口：`8092`
 - 前端：`src/main/resources/static`（原生 ES Module，SSE 事件契约与 v1 完全一致）
+
+## 本次更新（2026-12-09）：多 Agent 能力对齐、用户/知识域管理完善与列表分页
+
+本次提交让 **ORCHESTRATE（多 Agent）模式与纯对话模式的“基础能力”对齐**，并补齐用户管理使用中暴露的删除、知识域、审计、分页与状态码问题。Ops 长时任务子系统见下一节。
+
+### 1. 多 Agent（ORCHESTRATE）与纯对话对齐
+
+- **基础能力**：orchestrator 现在拥有基础工具（天气 / 外部 API / 时间 / 文档输出 / 地图）与全部 MCP，简单问题直接回答，只有需要专业知识检索、文件分析、组网规划时才 `dispatch_agents`；orchestrator 的 `skill-names` 由空改为 `"*"`。FILE / KNOWLEDGE 工具仍保持各自 Agent 独占（不破坏既有隔离测试）。
+- **附件**：ORCHESTRATE 不再因带附件强制降级为 CHAT；附件内容进入编排共享上下文，由 orchestrator 决定直答或派发。
+- **worker 执行**：新增 `AgentBase.processStreaming(...)`，worker 按**会话所选模型**执行并流式回传；`dispatch_agents` 支持 `model_usage`、`agent_tool`（工具调用/结果）、`agent_error`（失败原因）、`agent_progress`（10s 心跳，避免主 Flux 空闲超时）。
+- **引用**：新增 `CitationCollector` 汇总顶层 RAG 与 worker 检索结果，按 `chunkId` 去重并统一 `K` 编号；本轮结束若有新增引用会补发 `sources(late=true)`，同时写入助手消息，刷新后仍可查看。
+- **并行**：会话级“并行”开关真正下发生效；`parallel=false` 时串行执行并把前序任务结果拼入下一条指令；超过 `maxAgents` 显式报错，不再静默截断。
+- **安全**：`FileAnalysisTool` 的四个工具全部增加知识域校验（拒绝越权读取其它域文件）；`knowledgeOverview` 的统计按当前账号可见域计算。
+- **前端**：对话内新增 Agent 执行轨迹、工具事件、错误与引用来源区块；历史消息同样渲染引用。
+- **新增配置**：`agent.orchestration.worker-output-max-chars`（默认 12000）、`dispatch-heartbeat-seconds`（默认 10）。
+
+### 2. 用户、角色与知识域管理
+
+- **物理删除用户**：由“停用”改为真正删除，并级联清理角色关联、知识域授权、用户画像/记忆、会话与文件；禁止删除当前登录账号，保留“唯一管理员”保护。
+- **知识域增删改查**：新增 `KB_DOMAIN` 注册表（标识、展示名、描述、内置标记）；管理台「用户与角色 → 知识域」可新增、改名、删除；内置 `default` 或域下仍有文档时拒绝删除；上传到新域时自动登记。
+- **审计日志**：支持 `limit/offset` 分页查询（返回 `total`），并新增保留天数 + Cron 定时清理（`app.audit.retention-days` / `app.audit.cleanup-cron`）。
+- **错误状态码**：`IdentityException` 统一映射为 401/403/404/409/429/503，不再被兜底异常处理器吞成 500，前端可展示具体原因。
+- **切换账号**：右上角「登录 / 切换账号」先注销当前会话再进入登录页，修复已登录时被直接弹回首页、无法切换的问题。
+- **管理台健壮性**：管理接口 15s / 知识域 5s 超时；知识域加载失败只提示、不阻塞用户与角色列表；失败时给出重试与登录入口。
+- **并发保护**：管理员不能移除自己的管理员角色（避免把自己锁在管理台外），并给出明确提示。
+
+### 3. 列表分页
+
+统一分页组件 `static/js/pager.js`（`pagerHtml` / `bindPager` / `pageSlice`），各列表不再一次性渲染全部数据：
+
+| 页面 | 分页方式 | 每页 |
+| --- | --- | --- |
+| 用户与角色 → 用户 | 服务端 `limit/offset/query` | 20 |
+| 用户与角色 → 角色 | 前端分页 | 10 |
+| 用户与角色 → 知识域 | 前端分页 | 6 |
+| 用户与角色 → 审计日志 | 服务端分页 | 20 |
+| 知识库 → 文档列表 | 前端分页 | 20 |
+| 记忆 → 长期记忆 | 前端分页 | 10 |
+
+- 搜索、删除当前页清空、角色/知识域增删后页码自动收敛到有效范围。
+- 新增 `GET /api/admin/identity/users/{id}`，编辑/分配角色/授权时只取单个用户，不再全量拉列表。
+- 修复达梦 `ROWNUM` 分页参数错误：外层上限改为 `offset + limit`，解决 `offset > 0` 时返回空列表、翻页失败的问题。
+
+### 4. 验证
+
+- `mvn -o test`：**373 passed / 2 skipped**（新增 `IdentityAdminServiceTest`、`CitationCollectorTest`、`FileAnalysisToolScopeTest`、`DispatchAgentsToolTest`、`AdminGuardTest` 等）。
+- 浏览器实测：用户 25 条 / 角色 13 个 / 知识域 8 个 / 文档 21 篇 / 记忆 12 条均可翻页；多 Agent 直答、附件、派发 worker、`agent_tool`、`sources(late=true)`、并行与串行、知识域越权拦截均已联调通过。
+
+## 本次更新（2026-12-06）：长时任务与故障监控处置（Ops）
+
+本次提交新增**长时任务子系统**：用户只要在对话里说一句「帮我盯着订单服务，挂了就看看怎么回事并处理」，Agent 会落一个后台监控任务，此后由**调度器 + 探测器**持续巡检；连续失败判定为故障后，自动进入**故障诊断 → 处置规划 → 审批 → 执行 → 复验 → 报告**流水线，并把任务卡、事件卡、审批卡回写到原对话。
+
+- **触发面与推理面分离**：巡检是纯 Java 探测（HTTP/TCP/ICMP/命令/MCP），零 token；只有判定故障时才调用一次专门的 `ops` Agent 做诊断，避免"用大模型定时轮询"的成本爆炸。
+- **耐久执行**：任务、运行、步骤、检查点、事件全部落达梦；每步提交后可断点续跑，进程重启由 `OpsScheduler` 对账回收（租约 + 心跳 + 退避重试，多实例用条件更新抢占，不需要分布式锁）。
+- **动作分级 R0–R4**：R0/R1 自动执行；R2 及以上默认挂起等人工审批（审批中心一键批准/拒绝），R4 只生成方案不自动执行；命令白名单 + 幂等键防重复执行。
+- **任务中心页面**：侧栏 🛰️ 打开 `#/ops`，与 `#/console` 平级的全屏视图，含概览、任务、事件、审批四个 Tab、144 格探测采样带、运行详情（步骤时间线/证据/审批/事件流）、通知抽屉与深链（`#/ops/tasks/{id}`、`#/ops/incidents/{id}`）。
+- **对话联动**：新增工具 `create_ops_task`、`list_ops_tasks`、`get_ops_task`、`run_ops_task_now`；工具返回后 SSE 立刻补发 `ops_card` 事件，历史消息里也有 `kind=task_card/incident_card/approval_card/report_card` 的卡片。
+- **可回退**：`ops.enabled=false` 时后端不注册工具、不建表、不调度、不推送，前端入口隐藏，老功能零影响。
+
+详细设计、使用方式、接口与运维说明见 [docs/ops-long-tasks.md](docs/ops-long-tasks.md)；本文第 10 节列出**全部工程改动清单**。
 
 ## 本次更新（2026-12-05）
 
@@ -71,7 +131,7 @@ mvn spring-boot:run -Dspring-boot.run.jvmArguments="-Dfile.encoding=UTF-8 -Dsun.
 
 ```bash
 curl http://127.0.0.1:8092/api/health
-# {"status":"up","redis":"up","redisSearch":"up","milvus":"up","vectorStore":"milvus","model":"configured","nacos":"up","agents":9}
+# {"status":"up","redis":"up","redisSearch":"up","milvus":"up","vectorStore":"milvus","model":"configured","nacos":"up","agents":10}
 ```
 
 其中 `redisSearch` 现在表示“知识库检索可用”（由 Milvus 状态推导，字段名保留以兼容旧前端），`milvus` 是 Milvus 连通性，`vectorStore` 标明当前检索后端。
@@ -84,7 +144,7 @@ curl http://127.0.0.1:8092/api/health
 src/main/java/com/cetc28/
 ├── AgentChatApplication.java        # 启动类
 ├── agentchat/
-│   ├── base/                        # AgentBase + 9 个 Agent + AgentRegistry
+│   ├── base/                        # AgentBase + 9 个对话 Agent + ops 诊断 Agent + AgentRegistry
 │   ├── state/                       # 每 Agent 独立的 Redis AgentStateStore
 │   ├── middleware/                  # ContextInjectionMiddleware（USER 消息注入）
 │   └── orchestration/               # dispatch_agents 工具与编排服务
@@ -92,11 +152,28 @@ src/main/java/com/cetc28/
 ├── config/                          # 模型、Redis、Nacos、Agent 装配
 ├── mcp/                             # MCP 连接管理与工具适配
 ├── memory/                          # Redis 用户偏好（与官方 MEMORY.md 并存）
+├── ops/                             # 长时任务：领域模型、探测、判定、耐久引擎、调度、审批、动作、通知
+│   ├── domain/                      # Task/Run/RunStep/Incident/Approval/ActionLog/Notification/EventRecord + 枚举
+│   ├── probe/                       # ProbeAdapter 与 http/tcp/icmp/command/mcp/mock 实现
+│   ├── action/                      # OpsAction 与 logCollect/restartService/http/mcp/notify/manual
+│   ├── service/                     # OpsStore、OpsRunEngine、VerdictEngine、SafetyPolicy、ActionService…
+│   ├── scheduler/                   # OpsScheduler（@Scheduled 扫描、租约、对账）
+│   ├── tool/                        # 对话侧工具 create_ops_task / list_ops_task…
+│   └── controller/                  # OpsController（/api/ops/**，含两个 SSE 端点）
 ├── rag/                             # 多格式解析、父子分块、Milvus 双集合、混合检索、rerank、引用构建
 ├── skill/                           # 本地 / Nacos / 组合技能仓库
 ├── tool/                            # 业务工具（知识检索、组网、文件、天气等）
 └── workflow/                        # 固定流水线，作为 run_workflow 工具暴露
 ```
+
+除 Java 包外，长时任务还涉及：
+
+| 路径 | 作用 |
+| --- | --- |
+| `src/main/resources/db/ops-schema.sql` | `OPS_*` 九张表与索引（达梦，启动时由 `DmSchemaInitializer` 幂等执行） |
+| `src/main/resources/prompts/ops.txt` | 诊断 Agent 提示词（只输出 JSON 契约） |
+| `src/main/resources/static/js/ops.js` | 任务中心前端（hash 路由、概览/任务/事件/审批、探测带、通知抽屉） |
+| `src/main/resources/static/css/ops.css` | 任务中心与对话卡片的样式（含暗色/移动端） |
 
 ## 4. 核心设计
 
@@ -475,6 +552,8 @@ rag:
 - **知识库按角色/用户授权**：`AUTH_KB_GRANT` 存「主体 → 知识域」，用户可见域 = 直接授权 ∪ 角色授权；
   自动 RAG（`ChatService`）与 Agent 主动检索（`KnowledgeSearchTool`）都在 Milvus 过滤条件里带 `domain in [...]`，
   越权域在上传、列表、检索、引用回读四处统一拦截。
+- **知识域管理**：`KB_DOMAIN` 注册域标识、展示名与描述，管理台「用户与角色 → 知识域」可新增/改名/删除
+  （域下仍有文档或内置 `default` 时拒绝删除），上传文档到新域会自动登记。
 - **画像与记忆**：`USR_PROFILE` + Redis 记忆，按轮次沉淀常用模式/模型/关注主题，注入到对话上下文最前面；
   「我的画像」页可查看并删除主题/记忆。
 - **界面隔离**：浏览器 localStorage 键按 `agentchat.u:<userId>:*` 分键，地球窗口名与 `chatId` 按用户生成，
@@ -525,9 +604,29 @@ agent:
     dispatch-heartbeat-seconds: 10
   permission:
     mode: BYPASS                   # BYPASS / DEFAULT / STRICT
+
+ops:                               # 长时任务与故障监控处置，详见 docs/ops-long-tasks.md
+  enabled: true                    # 总开关；false 时不建表/不注册工具/不调度/不推送
+  scheduler:
+    tick-ms: 15000                 # 调度扫描间隔
+    lease-seconds: 180             # 运行心跳超时视为进程死亡，回收重试
+    max-concurrent-tasks: 8
+  probe:
+    default-timeout-ms: 3000
+    consecutive-failures: 3        # 连续失败 N 次才判故障
+    recovery-successes: 2          # 连续成功 N 次才判恢复
+    command-allowlist: systemctl,docker,ping,curl,kubectl,journalctl
+  agent:
+    timeout-seconds: 180           # 单次诊断 LLM 调用超时
+  actions:
+    require-approval-level: R2     # 该级别及以上必须人工审批
+    approval-ttl-minutes: 30
+    command-allowlist: systemctl,docker,curl
+  notify:
+    max-per-day: 100
 ```
 
-模型、Redis、Nacos、MCP、RAG、上传目录等沿用 v1 的配置键，见 `application.yml` 注释。
+模型、Redis、Nacos、MCP、RAG、上传目录等沿用 v1 的配置键，见 `application.yml` 注释。`ops.*` 全部可用环境变量覆盖（如 `OPS_ENABLED=false`）。
 
 ### Nacos 提示词兼容
 
@@ -563,7 +662,7 @@ mvn test          # 单元测试（含状态隔离、注入、编排、SSE 映�
 mvn verify        # 打包 + 测试
 ```
 
-当前基线：313 个测试通过（2 skipped，含需要 `-Drag.eval=true` 才运行的 RAG 评测），其中地图/标绘相关 28 个。
+当前基线：**362 个测试通过（2 skipped，含需要 `-Drag.eval=true` 才运行的 RAG 评测）**，其中地图/标绘相关 28 个、长时任务（ops）相关 49 个（`OpsCronTest`、`JsonExtractorTest`、`TaskSpecFactoryTest`、`SafetyPolicyTest`、`VerdictEngineTest`、`OpsEnumsTest`、`OpsJsonTest`、`ActionServiceTest`、`ProbingServiceTest`）。
 surefire 已固定 `-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8`：Milvus BM25 中文检索依赖 JVM 默认字符集，测试 JVM 与生产 JVM 必须一致。
 
 ## 9. 已知限制
@@ -572,3 +671,89 @@ surefire 已固定 `-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8`：Milvus BM2
 - MCP 服务连接变化仍会触发 Agent 快照重建（在途请求使用旧快照，完成后关闭）。
 - 计划模式仅 orchestrator 启用，计划文件位于用户工作区 `plans/PLAN.md`。
 - `reasoning` 事件的粒度取决于模型供应商；部分模型会把分析文本混入正文增量。
+- 长时任务的自动处置默认封顶在 R1（低风险自愈），R2 及以上必须走审批；这是刻意的安全默认，需要自动重启等能力时请逐任务提高 `autoLevel` 并保留审批记录。
+- 命令类动作不经 shell，只支持白名单首 token + 参数数组；复杂脚本请封装为独立命令或 MCP 工具。
+- 探测并发在单进程内（`ops.scheduler.max-concurrent-tasks`），上千设备建议分片部署多实例（调度已支持条件更新抢占）。
+- `ops.retention.*` 目前只定义保留口径，运行期不自动清理运行/事件数据，避免误删审计记录；建议用达梦作业定期归档。
+
+## 10. 长时任务（Ops）工程改动清单
+
+本节列出 2026-12-06 这次改动涉及的**全部工程文件**，便于评审、合并与回滚。功能说明见 [docs/ops-long-tasks.md](docs/ops-long-tasks.md)。
+
+### 10.1 新增后端（`src/main/java/com/cetc28/ops/`）
+
+| 路径 | 作用 |
+| --- | --- |
+| `config/OpsProperties.java` | `ops.*` 全部配置项的类型化绑定 |
+| `domain/OpsEnums.java` | TaskStatus/RunStatus/RunStage/IncidentStatus/ApprovalStatus/ActionLevel/Severity/TriggerType/NotificationType |
+| `domain/OpsResource.java`、`OpsTask.java`、`OpsRun.java`、`OpsRunStep.java`、`OpsIncident.java`、`OpsApproval.java`、`OpsActionLog.java`、`OpsNotification.java`、`OpsEventRecord.java` | 领域对象（Lombok） |
+| `dto/TaskSpec.java`、`Diagnosis.java`、`ActionSpec.java`、`ProbeReport.java`、`ProbeSample.java`、`Verdict.java` | 跨层数据契约 |
+| `probe/ProbeAdapter.java`、`HttpProbeAdapter.java`、`TcpProbeAdapter.java`、`IcmpProbeAdapter.java`、`CommandProbeAdapter.java`、`McpProbeAdapter.java`、`MockProbeAdapter.java`、`ProbeResult.java`、`ProbingService.java` | 探测适配器与采样带 |
+| `action/OpsAction.java`、`ActionContext.java`、`ActionResult.java`、`LogCollectAction.java`、`RestartServiceAction.java`、`HttpAction.java`、`McpAction.java`、`NotifyAction.java`、`ManualAction.java` | 可执行动作（白名单 + 超时） |
+| `service/OpsStore.java` | 达梦 JDBC 仓储（9 张表全部读写） |
+| `service/OpsTaskService.java` | 任务创建/规范化/暂停/恢复/删除/下次触发 |
+| `service/OpsRunEngine.java` | 运行状态机、检查点、审批挂起与恢复、通知与回写 |
+| `service/VerdictEngine.java` | 连续失败/恢复判定、严重级别、去重指纹 |
+| `service/SafetyPolicy.java` | 动作分级（模型声明与命令下限取高）、审批判定 |
+| `service/ActionService.java` | 动作执行、幂等键、审计日志 |
+| `service/OpsDiagnosisService.java` | 证据包拼装、调用 ops Agent、JSON 解析与降级 |
+| `service/TaskSpecFactory.java` | 从自然语言意图生成 TaskSpec |
+| `service/OpsChatContext.java` | 每轮对话注入"后台在监控什么"摘要 |
+| `service/ConversationPoster.java` | 任务/事件/审批/报告卡片写回会话 |
+| `service/OpsEventService.java`、`OpsLiveHub.java` | 运行事件落库与 SSE 扇出 |
+| `service/NotificationService.java` | 站内通知（免打扰、每日上限） |
+| `scheduler/OpsScheduler.java` | 到期扫描、租约对账、审批过期 |
+| `agent/OpsAgent.java` | 诊断 Agent（`agentId=ops`，无状态 worker） |
+| `tool/OpsTaskTool.java`、`OpsQueryTool.java` | 对话工具 `create_ops_task`/`list_ops_tasks`/`get_ops_task`/`run_ops_task_now` |
+| `util/OpsCron.java`、`JsonExtractor.java`、`OpsId.java` | 5 段 cron、宽松 JSON 提取、ID 生成 |
+| `controller/OpsController.java` | `/api/ops/**`，含运行级与用户级 SSE |
+
+### 10.2 新增资源
+
+| 路径 | 作用 |
+| --- | --- |
+| `src/main/resources/db/ops-schema.sql` | 9 张 `OPS_*` 表 + 8 个索引 |
+| `src/main/resources/prompts/ops.txt` | 诊断 Agent 提示词（JSON 契约 + R0–R4 分级纪律） |
+| `src/main/resources/static/css/ops.css` | 任务中心样式（含暗色与移动端） |
+| `src/main/resources/static/js/ops.js` | 任务中心页面（hash 路由、概览/任务/事件/审批、SSE、通知抽屉） |
+| `docs/ops-long-tasks.md` | 功能、架构、配置、API、验收、排障 |
+| `src/test/java/com/cetc28/ops/**`（9 个测试类） | 49 个新增单测 |
+
+### 10.3 修改的既有文件
+
+| 文件 | 改动 |
+| --- | --- |
+| `agentchat/base/AgentBase.java` | `ToolGroup` 枚举新增 `OPS` |
+| `config/AgentSystemConfig.java` | 注入 `OpsTaskTool`/`OpsQueryTool`，注册到 BASE/WITH_MCP/ORCHESTRATOR；新增 `OPS` 工具组（common + knowledgeSearch + 只读查询工具） |
+| `chat/ChatMessage.java` | 新增 `kind`（默认 `text`）与 `refs`，以及 `KIND_TEXT/KIND_TASK_CARD/KIND_INCIDENT_CARD/KIND_APPROVAL_CARD` 常量 |
+| `chat/ChatService.java` | 注入 `OpsChatContext`；构造上下文时注入任务摘要；`closeTool` 后补发 `ops_card` 事件（`maybeSendOpsCard`） |
+| `identity/DmSchemaInitializer.java` | 启动时按 `ops.enabled` 幂等执行 `db/ops-schema.sql` |
+| `resources/application.yml` | 新增 `agent.system.agents.ops` 与顶层 `ops.*` 配置块 |
+| `resources/prompts/chat.txt` | 新增「长时任务与监控」行为规则（创建/查询/立即检查，不在对话里执行 R3/R4） |
+| `resources/prompts/orchestrator.txt` | 新增长时任务工具选择规则（不派 worker） |
+| `static/index.html` | 引入 `ops.css`；侧栏新增 `#btnOps`；新增 `#ops` 全屏容器与通知抽屉 |
+| `static/js/app.js` | 启动时 `initOps()` |
+| `static/js/chat.js` | 处理 `ops_card` 事件；历史消息按 `kind` 渲染卡片；新增任务/事件/审批/报告四类卡片 |
+| `test/java/com/cetc28/chat/ChatServiceOutputTest.java` | 构造器新增 `OpsChatContext` mock |
+
+### 10.4 数据库与接口变更
+
+- 新增表：`OPS_RESOURCE`、`OPS_TASK`、`OPS_RUN`、`OPS_RUN_STEP`、`OPS_INCIDENT`、`OPS_APPROVAL`、`OPS_ACTION_LOG`、`OPS_NOTIFICATION`、`OPS_EVENT`（启动自动建表，无需手工执行；生产可先人工审阅 `ops-schema.sql`）。
+- 新增 HTTP 接口前缀 `/api/ops`，完整列表见 `docs/ops-long-tasks.md` 第 7 节；均为新增，不改动既有接口。
+- 新增 SSE 事件：聊天流中的 `ops_card`；独立端点 `/api/ops/stream`（通知）、`/api/ops/runs/{runId}/stream`（运行事件）。
+- 新增对话工具：`create_ops_task`、`list_ops_tasks`、`get_ops_task`、`run_ops_task_now`（仅 chat/orchestrator 可见）。
+
+### 10.5 兼容性、回退与升级
+
+- **回退**：`ops.enabled=false` 即可完全关闭（不建表、不注册 Agent 工具、不调度、不推送、前端入口隐藏）；即使保留 `OPS_*` 表也不影响既有功能。
+- **无破坏性变更**：`ChatMessage` 新字段对旧数据默认 `kind=text`；既有 SSE 事件与接口契约不变；`agent.system.agents` 九项保持不变。
+- **升级步骤**：替换 jar → 启动（自动补表）→ 侧栏出现 🛰️ → 对话里说「监控 …」验证；生产建议先 `ops.enabled=false` 启动一次确认无异常，再开启。
+- **依赖**：未新增任何 Maven 依赖（cron 解析、JSON 提取、任务调度均为自研轻量实现）。
+
+### 10.6 验证记录
+
+- `mvn -DskipTests compile`：BUILD SUCCESS。
+- `mvn test`：**362 tests, 0 failures, 0 errors, 2 skipped**（新增 49）；实机联调记录见 `docs/ops-long-tasks.md` §8。
+- 实机联调（本机 18092 端口，达梦 + Redis + Milvus 全栈）：健康巡检单步完成且 `tokensIn/tokensOut=0`；连续 3 次探测失败自动开事件并调用 LLM 诊断；R2 动作进入审批，批准后运行从 ACTING 继续；模型输出非 JSON 时自动重试一次，仍失败才降级转人工；探测采样带按 `(resourceId, target)` 隔离。
+- 前端实测（2026-12-06，Edge headless + CDP）：任务中心与通知抽屉可正常打开和关闭（X / Esc / 点遮罩三条路径）、详情页「返回」按钮可用、任务/运行详情字段（标题、状态、阶段、开始时间、步骤时间线）渲染正确；修复了抽屉因 `display:flex` 覆盖 `[hidden]` 而无法关闭、详情取错响应层级、`#btnOps` 隐藏失效、toast 缺 `.show` 类，以及 `OPS_RUN.STARTED_AT` 未持久化的问题。
+- 手工验收路径与预期结果见 `docs/ops-long-tasks.md` 第 8 节。

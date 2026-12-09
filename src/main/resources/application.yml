@@ -134,6 +134,12 @@ app:
     default-read-domains: ${KNOWLEDGE_DEFAULT_DOMAINS:default}
     # true=未授权用户看不到任何知识；false=回落到 default-read-domains
     deny-all-when-unassigned: ${KNOWLEDGE_DENY_ALL:false}
+  # ========== 审计日志 ==========
+  audit:
+    # 审计日志保留天数；<=0 表示不自动清理
+    retention-days: ${AUDIT_RETENTION_DAYS:90}
+    # 清理任务执行时间（Spring cron，默认每天 04:30）
+    cleanup-cron: "${AUDIT_CLEANUP_CRON:0 30 4 * * *}"
   # ========== 嵌入大系统 ==========
   embed:
     # 允许把本系统嵌入的父页面来源（逗号分隔，留空=不限制/不加 CSP 头）
@@ -509,6 +515,13 @@ agent:
         enabled: true
         temperature: 0.3
         skill-names: "*"
+      # 长时任务的后台诊断 Agent：只在故障运行时被 OpsRunEngine 调用，不参与对话路由
+      ops:
+        name: "运维诊断Agent"
+        description: "长时任务的故障诊断与处置规划（后台运行）"
+        enabled: true
+        temperature: 0.2
+        skill-names: ""
   # ========== 多 Agent 编排（orchestrate 模式） ==========
   orchestration:
     # 并行执行时最多同时调度多少个 Agent（超出部分不再调度，仅告警）
@@ -542,6 +555,46 @@ agent:
     plan-mode-enabled: ${AGENT_HARNESS_PLAN_MODE:true}
     # 单个 ReAct 循环的最大迭代次数
     max-iters: ${AGENT_HARNESS_MAX_ITERS:12}
+
+# ========== 长时任务与故障处置 ==========
+# 设计：探测零 token，只有判定为故障时才调用 LLM 诊断；所有处置动作默认只到 R1，
+# R2 及以上必须走审批。关闭 enabled 后建表、调度、对话工具全部停用。
+ops:
+  enabled: ${OPS_ENABLED:true}
+  scheduler:
+    tick-ms: 15000
+    initial-delay-ms: 20000
+    max-concurrent-tasks: 8
+    lease-seconds: 180
+    claim-batch: 32
+    retry-backoff-seconds: 30
+    max-attempts: 3
+  probe:
+    default-timeout-ms: 3000
+    consecutive-failures: 3
+    recovery-successes: 2
+    latency-warn-ms: 1500
+    band-size: 144
+    command-allowlist: "systemctl,docker,ping,curl,kubectl,journalctl"
+  dedup:
+    window-seconds: 300
+  agent:
+    timeout-seconds: 180
+    evidence-max-chars: 8000
+  actions:
+    require-approval-level: R2
+    approval-ttl-minutes: 30
+    timeout-seconds: 30
+    command-allowlist: "systemctl,docker,curl"
+  notify:
+    max-per-day: 100
+    quiet-hours: ""
+    p1-bypass-quiet: true
+  retention:
+    run-days: 90
+    incident-days: 365
+    events-per-run: 2000
+    write-back-to-chat: true
 
 # ========== 日志 ==========
 logging:

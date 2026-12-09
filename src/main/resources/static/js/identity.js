@@ -3,8 +3,16 @@
 import { get, post, put, patch, del } from './api.js';
 import { escapeHtml } from './markdown.js';
 import { authState } from './auth.js';
+import { pagerHtml, bindPager, pageSlice, clampOffset } from './pager.js';
 
 const esc = (value) => escapeHtml(String(value ?? ''));
+
+// 列表分页状态：用户走后端分页，角色/知识域是手工维护的小列表，前端分页即可（弹窗仍需要完整列表）。
+const listing = {
+  users: { offset: 0, size: 20, query: '' },
+  roles: { offset: 0, size: 10 },
+  domains: { offset: 0, size: 6 },
+};
 
 function notify(message, ok = true) {
   const el = document.getElementById('toast');
@@ -85,7 +93,7 @@ function field(name, label, { type = 'text', value = '', placeholder = '', hint 
 
 function domainCheckboxes(domains, selected = []) {
   const set = new Set(selected || []);
-  if (!domains.length) return '<div class="cs-empty">暂无知识域，先去知识库上传文档或创建授权</div>';
+  if (!domains.length) return '<div class="cs-empty">暂无知识域，先在上方“知识域”卡片新增</div>';
   return `<div class="cs-check-grid">${domains.map((item) => {
     const domain = item.domain || item;
     const stats = item.files === undefined ? '' : `（${item.files} 文件 / ${item.chunks} 段）`;
@@ -94,6 +102,81 @@ function domainCheckboxes(domains, selected = []) {
       <span>${esc(domain)} <small>${esc(stats)}</small></span>
     </label>`;
   }).join('')}</div>`;
+}
+
+function domainCard(item) {
+  const key = item.domain;
+  const label = item.name && item.name !== key ? `${item.name}（${key}）` : key;
+  const builtIn = !!item.builtIn;
+  return `<span class="cs-domain" data-domain="${esc(key)}">
+    <b>${esc(label)}</b>
+    <small>${item.files || 0} 文件 / ${item.chunks || 0} 段 / ${item.grants || 0} 授权</small>
+    ${builtIn ? badge('off', '内置') : `
+      <button class="btn-sm" data-domain-act="edit" type="button">编辑</button>
+      <button class="btn-sm danger" data-domain-act="delete" type="button">删除</button>`}
+  </span>`;
+}
+
+function bindDomainActions(body, { domains, reload }) {
+  body.querySelector('#btnDomainCreate')?.addEventListener('click', () => {
+    openDialog({
+      title: '新增知识域',
+      bodyHtml: `
+        ${field('domain', '知识域标识', { placeholder: '例如 ops、装备保障（创建后不可改）' })}
+        ${field('name', '显示名称', { placeholder: '可留空，默认同标识' })}
+        ${field('description', '描述', { placeholder: '可选' })}`,
+      onOk: async (scope) => {
+        const key = valueOf(scope, 'domain');
+        if (!key) throw new Error('知识域标识不能为空');
+        const created = await post('/api/admin/identity/domains', {
+          domain: key,
+          name: valueOf(scope, 'name'),
+          description: valueOf(scope, 'description'),
+        });
+        notify(`知识域「${created.domain || key}」已创建`);
+        reload();
+      },
+    });
+  });
+
+  bindDomainRows(body, { domains, reload });
+}
+
+function bindDomainRows(body, { domains, reload }) {
+  body.querySelectorAll('[data-domain-act]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const key = button.closest('[data-domain]')?.dataset.domain;
+      const item = domains.find((entry) => entry.domain === key) || {};
+      if (!key) return;
+      const act = button.dataset.domainAct;
+      try {
+        if (act === 'edit') {
+          openDialog({
+            title: `编辑知识域 · ${key}`,
+            bodyHtml: `
+              ${field('name', '显示名称', { value: item.name || key })}
+              ${field('description', '描述', { value: item.description || '' })}`,
+            onOk: async (scope) => {
+              await patch(`/api/admin/identity/domains/${encodeURIComponent(key)}`, {
+                name: valueOf(scope, 'name'),
+                description: valueOf(scope, 'description'),
+              });
+              notify('知识域已更新');
+              reload();
+            },
+          });
+        } else if (act === 'delete') {
+          const grants = item.grants || 0;
+          if (!window.confirm(`删除知识域「${key}」？\n会同时删除该域的 ${grants} 条授权；域下仍有文档时会被拒绝。`)) return;
+          await del(`/api/admin/identity/domains/${encodeURIComponent(key)}`);
+          notify('知识域已删除');
+          reload();
+        }
+      } catch (error) {
+        notify(error.message || '操作失败', false);
+      }
+    });
+  });
 }
 
 function roleCheckboxes(roles, selected = []) {
@@ -117,41 +200,47 @@ function valueOf(scope, name) {
 /* ---------------- 用户与角色 ---------------- */
 
 export async function renderUsers(body) {
+  const userState = listing.users;
   let usersPage = { total: 0, items: [] };
   let roles = [];
   let domains = [];
-  let forbidden = null;
+  let failure = null;
   try {
     const results = await Promise.all([
-      get('/api/admin/identity/users?limit=200&offset=0'),
-      get('/api/admin/identity/roles'),
-      get('/api/admin/identity/domains'),
+      get(`/api/admin/identity/users?limit=${userState.size}&offset=${userState.offset}&query=${encodeURIComponent(userState.query)}`, { timeoutMs: 15000 }),
+      get('/api/admin/identity/roles', { timeoutMs: 15000 }),
     ]);
     usersPage = results[0] || usersPage;
     roles = results[1] || [];
-    domains = results[2] || [];
   } catch (error) {
-    forbidden = error;
+    failure = error;
   }
 
-  if (forbidden) {
-    const state = authState();
-    body.innerHTML = `
-      <div class="cs-stack">
-        <section class="cs-card">
-          <div class="cs-card-head"><h2>需要管理员权限</h2>${badge('warn', '403')}</div>
-          <p class="cs-hint">${esc(forbidden.message || '无权限访问用户管理接口')}</p>
-          <p class="cs-hint">当前身份：${esc(state.authenticated ? (state.displayName || state.loginName) : '匿名')}。
-          请使用管理员账号登录，或在本机访问 / 在「设置」里配置管理令牌。</p>
-          <div class="cs-inline">
-            <a class="btn primary" href="/login?redirect=${encodeURIComponent('/#/admin/users')}">管理员登录</a>
-          </div>
-        </section>
-      </div>`;
+  if (failure) {
+    renderEntryError(body, failure);
     return;
   }
 
+  // 当前页被删空或搜索后越界时回到第一页，避免停在“暂无用户”的空页。
+  if (!(usersPage.items || []).length && userState.offset > 0) {
+    userState.offset = 0;
+    try {
+      usersPage = (await get(`/api/admin/identity/users?limit=${userState.size}&offset=0&query=${encodeURIComponent(userState.query)}`, { timeoutMs: 10000 })) || usersPage;
+    } catch (error) {
+      renderEntryError(body, error);
+      return;
+    }
+  }
+
+  // 知识域是辅助信息，单独限时加载：即使知识库/Redis 慢，用户与角色表也照常可用。
+  domains = await get('/api/admin/identity/domains', { timeoutMs: 5000 }).catch((error) => {
+    notify(`知识域加载失败：${error.message || '请求超时'}`, false);
+    return [];
+  });
+
   const roleByCode = new Map(roles.map((role) => [role.code, role]));
+  listing.roles.offset = clampOffset(listing.roles.offset, roles.length, listing.roles.size);
+  listing.domains.offset = clampOffset(listing.domains.offset, domains.length, listing.domains.size);
 
   body.innerHTML = `
     <div class="cs-stack">
@@ -170,6 +259,7 @@ export async function renderUsers(body) {
           <thead><tr><th>用户</th><th>角色</th><th>知识域</th><th>来源 / 状态</th><th>最近登录</th><th>操作</th></tr></thead>
           <tbody id="userBody">${userRows(usersPage.items, roleByCode)}</tbody>
         </table>
+        <div class="cs-pager" id="userPager"></div>
       </section>
 
       <section class="cs-card">
@@ -184,15 +274,21 @@ export async function renderUsers(body) {
           <thead><tr><th>角色</th><th>编码</th><th>成员</th><th>知识域</th><th>操作</th></tr></thead>
           <tbody id="roleBody">${roleRows(roles)}</tbody>
         </table>
+        <div class="cs-pager" id="rolePager"></div>
       </section>
 
       <section class="cs-card">
-        <div class="cs-card-head"><h2>知识域</h2><span class="cs-sub">来自知识库文档与管理端授权</span></div>
-        <div class="cs-domain-list">
-          ${domains.map((item) => `<span class="cs-domain">${esc(item.domain)}
-            <small>${item.files || 0} 文件 / ${item.chunks || 0} 段</small></span>`).join('')
-            || '<div class="cs-empty">暂无知识域</div>'}
+        <div class="cs-card-head">
+          <h2>知识域</h2>
+          <div class="cs-inline">
+            <span class="cs-sub">域是检索隔离与授权的最小单位，可增删改查</span>
+            <button class="btn primary" id="btnDomainCreate">＋ 新增知识域</button>
+          </div>
         </div>
+        <div class="cs-domain-list" id="domainList">
+          ${domains.map(domainCard).join('') || '<div class="cs-empty">暂无知识域</div>'}
+        </div>
+        <div class="cs-pager" id="domainPager"></div>
       </section>
 
       <section class="cs-card">
@@ -201,10 +297,43 @@ export async function renderUsers(body) {
       </section>
     </div>`;
 
-  bindUserActions(body, { roles, domains, roleByCode });
-  bindRoleActions(body, { roles, domains });
+  const ctx = { roles, domains, roleByCode, reload: () => renderUsers(body) };
+  renderRolePage(body, ctx);
+  renderDomainPage(body, ctx);
+  renderUserPager(body, usersPage.total || 0, ctx);
+  bindUserActions(body, ctx);
+  bindRoleActions(body, { domains });
+  bindDomainActions(body, { domains, reload: ctx.reload });
   loadAudit(body);
   body.querySelector('#btnAuditRefresh')?.addEventListener('click', () => loadAudit(body));
+}
+
+/** 加载失败时的兜底：403 给出登录入口，其它错误给重试，避免一直停在“加载中…”。 */
+function renderEntryError(body, error) {
+  const state = authState();
+  const forbidden = error && error.status === 403;
+  body.innerHTML = forbidden ? `
+    <div class="cs-stack">
+      <section class="cs-card">
+        <div class="cs-card-head"><h2>需要管理员权限</h2>${badge('warn', '403')}</div>
+        <p class="cs-hint">${esc(error.message || '无权限访问用户管理接口')}</p>
+        <p class="cs-hint">当前身份：${esc(state.authenticated ? (state.displayName || state.loginName) : '匿名')}。
+        请使用管理员账号登录，或在本机访问 / 在「设置」里配置管理令牌。</p>
+        <div class="cs-inline">
+          <a class="btn primary" href="/login?redirect=${encodeURIComponent('/#/admin/users')}">管理员登录</a>
+        </div>
+      </section>
+    </div>` : `
+    <div class="cs-stack">
+      <section class="cs-card">
+        <div class="cs-card-head"><h2>用户管理加载失败</h2>${badge('warn', '错误')}</div>
+        <p class="cs-hint">${esc(error?.message || '请求失败')}</p>
+        <div class="cs-inline">
+          <button class="btn primary" id="btnUserRetry">重试</button>
+        </div>
+      </section>
+    </div>`;
+  body.querySelector('#btnUserRetry')?.addEventListener('click', () => renderUsers(body));
 }
 
 function userRows(items, roleByCode) {
@@ -251,25 +380,100 @@ function roleRows(roles) {
     </tr>`).join('');
 }
 
-function bindUserActions(body, { roles, domains, roleByCode }) {
-  const reload = () => renderUsers(body);
-  const search = body.querySelector('#userSearch');
-  body.querySelector('#btnUserSearch')?.addEventListener('click', async () => {
-    const query = (search.value || '').trim();
-    try {
-      const page = await get(`/api/admin/identity/users?limit=200&offset=0&query=${encodeURIComponent(query)}`);
-      const tbody = body.querySelector('#userBody');
-      tbody.innerHTML = userRows(page.items, roleByCode);
-      const count = body.querySelector('#userCount');
-      if (count) count.textContent = `共 ${page.total || 0} 个用户`;
-      bindUserRow(body, { roles, domains, roleByCode, reload });
-    } catch (error) {
-      notify(error.message || '搜索失败', false);
+function renderUserPager(body, total, ctx) {
+  const pager = body.querySelector('#userPager');
+  if (!pager) return;
+  const state = listing.users;
+  pager.innerHTML = pagerHtml({ total, pageSize: state.size, offset: state.offset, unit: '个用户' });
+  bindPager(pager, {
+    total,
+    pageSize: state.size,
+    offset: state.offset,
+    onChange: (offset) => loadUserPage(body, offset, ctx),
+  });
+}
+
+async function loadUserPage(body, offset, ctx) {
+  const state = listing.users;
+  state.offset = Math.max(0, Number(offset) || 0);
+  const tbody = body.querySelector('#userBody');
+  if (!tbody) return;
+  try {
+    const page = await get(`/api/admin/identity/users?limit=${state.size}&offset=${state.offset}&query=${encodeURIComponent(state.query)}`, { timeoutMs: 10000 });
+    if (!(page.items || []).length && state.offset > 0) {
+      state.offset = 0;
+      return loadUserPage(body, 0, ctx);
     }
+    tbody.innerHTML = userRows(page.items, ctx.roleByCode);
+    const count = body.querySelector('#userCount');
+    if (count) count.textContent = `共 ${page.total || 0} 个用户`;
+    renderUserPager(body, page.total || 0, ctx);
+    bindUserRow(body, ctx);
+  } catch (error) {
+    notify(error.message || '加载用户失败', false);
+  }
+}
+
+function renderRolePage(body, ctx) {
+  const state = listing.roles;
+  const tbody = body.querySelector('#roleBody');
+  if (!tbody) return;
+  state.offset = clampOffset(state.offset, ctx.roles.length, state.size);
+  tbody.innerHTML = roleRows(pageSlice(ctx.roles, state.offset, state.size));
+  const pager = body.querySelector('#rolePager');
+  if (!pager) return;
+  pager.innerHTML = pagerHtml({ total: ctx.roles.length, pageSize: state.size, offset: state.offset, unit: '个角色' });
+  bindPager(pager, {
+    total: ctx.roles.length,
+    pageSize: state.size,
+    offset: state.offset,
+    onChange: (offset) => {
+      state.offset = offset;
+      renderRolePage(body, ctx);
+    },
+  });
+  bindRoleRows(body, { domains: ctx.domains });
+}
+
+function renderDomainPage(body, ctx) {
+  const state = listing.domains;
+  const list = body.querySelector('#domainList');
+  if (!list) return;
+  state.offset = clampOffset(state.offset, ctx.domains.length, state.size);
+  list.innerHTML = pageSlice(ctx.domains, state.offset, state.size).map(domainCard).join('')
+    || '<div class="cs-empty">暂无知识域</div>';
+  const pager = body.querySelector('#domainPager');
+  if (!pager) return;
+  pager.innerHTML = pagerHtml({ total: ctx.domains.length, pageSize: state.size, offset: state.offset, unit: '个知识域' });
+  bindPager(pager, {
+    total: ctx.domains.length,
+    pageSize: state.size,
+    offset: state.offset,
+    onChange: (offset) => {
+      state.offset = offset;
+      renderDomainPage(body, ctx);
+    },
+  });
+  bindDomainRows(body, { domains: ctx.domains, reload: ctx.reload });
+}
+
+function bindUserActions(body, ctx) {
+  const { roles, domains, roleByCode, reload } = ctx;
+  const search = body.querySelector('#userSearch');
+  body.querySelector('#btnUserSearch')?.addEventListener('click', () => {
+    listing.users.query = (search.value || '').trim();
+    loadUserPage(body, 0, ctx);
+  });
+  search?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    listing.users.query = (search.value || '').trim();
+    loadUserPage(body, 0, ctx);
   });
   body.querySelector('#btnUserAll')?.addEventListener('click', () => {
-    search.value = '';
-    reload();
+    if (search) search.value = '';
+    listing.users.query = '';
+    loadUserPage(body, 0, ctx);
   });
   body.querySelector('#btnUserCreate')?.addEventListener('click', () => {
     openDialog({
@@ -385,9 +589,9 @@ function bindUserRow(body, ctx) {
               onOk: async () => {},
             });
           } else if (act === 'delete') {
-            if (!window.confirm('删除该用户？\n会停用账号并清除角色与知识域授权，历史会话仍保留。')) return;
+            if (!window.confirm('删除该用户？\n将永久删除账号，并清除其角色、知识域授权、画像/记忆与会话记录，且不可恢复。')) return;
             await del(`/api/admin/identity/users/${encodeURIComponent(userId)}`);
-            notify('用户已删除（软删除）');
+            notify('用户已删除');
             reload();
           }
         } catch (error) {
@@ -399,10 +603,7 @@ function bindUserRow(body, ctx) {
 }
 
 async function getUser(userId) {
-  const page = await get(`/api/admin/identity/users?limit=200&offset=0`);
-  const found = (page.items || []).find((item) => item.userId === userId);
-  if (!found) throw new Error('用户不存在或列表已刷新');
-  return found;
+  return get(`/api/admin/identity/users/${encodeURIComponent(userId)}`, { timeoutMs: 10000 });
 }
 
 function bindRoleActions(body, { domains }) {
@@ -436,6 +637,11 @@ function bindRoleActions(body, { domains }) {
     });
   });
 
+  bindRoleRows(body, { domains });
+}
+
+function bindRoleRows(body, { domains }) {
+  const reload = () => renderUsers(body);
   body.querySelectorAll('#roleBody tr[data-role]').forEach((row) => {
     const roleId = row.dataset.role;
     row.querySelectorAll('[data-act]').forEach((button) => {
@@ -485,19 +691,29 @@ function bindRoleActions(body, { domains }) {
   });
 }
 
-async function loadAudit(body) {
+async function loadAudit(body, offset = 0) {
   const holder = body.querySelector('#auditBody');
   if (!holder) return;
+  const pageSize = 20;
   try {
-    const entries = await get('/api/admin/identity/audit?limit=100');
-    if (!entries || !entries.length) {
-      holder.innerHTML = '<div class="cs-empty">暂无审计记录</div>';
+    const page = await get(`/api/admin/identity/audit?limit=${pageSize}&offset=${offset}`, { timeoutMs: 10000 });
+    // 兼容旧版返回纯数组的部署。
+    const items = Array.isArray(page) ? page : (page.items || []);
+    const total = Array.isArray(page) ? items.length : Number(page.total || 0);
+    const size = Array.isArray(page) ? items.length : Number(page.limit || pageSize);
+    if (!items.length) {
+      holder.innerHTML = offset > 0
+        ? '<div class="cs-empty">这一页没有更多记录 <button class="btn-sm" id="auditBackFirst" type="button">返回第一页</button></div>'
+        : '<div class="cs-empty">暂无审计记录</div>';
+      holder.querySelector('#auditBackFirst')?.addEventListener('click', () => loadAudit(body, 0));
       return;
     }
+    const pages = Math.max(1, Math.ceil(total / Math.max(1, size)));
+    const current = Math.floor(offset / Math.max(1, size)) + 1;
     holder.innerHTML = `
       <table class="admin-table">
         <thead><tr><th>时间</th><th>动作</th><th>操作者</th><th>对象</th><th>详情</th><th>来源 IP</th></tr></thead>
-        <tbody>${entries.map((item) => `
+        <tbody>${items.map((item) => `
           <tr>
             <td>${esc(fmtTime(item.createdAt))}</td>
             <td class="cs-mono">${esc(item.action)}</td>
@@ -506,7 +722,14 @@ async function loadAudit(body) {
             <td>${esc(item.detail || '')}</td>
             <td>${esc(item.clientIp || '')}</td>
           </tr>`).join('')}</tbody>
-      </table>`;
+      </table>
+      <div class="cs-audit-pager">
+        <span class="cs-hint">共 ${total} 条 · 第 ${current} / ${pages} 页</span>
+        <button class="btn-sm" id="auditPrev" type="button" ${offset <= 0 ? 'disabled' : ''}>上一页</button>
+        <button class="btn-sm" id="auditNext" type="button" ${current >= pages ? 'disabled' : ''}>下一页</button>
+      </div>`;
+    holder.querySelector('#auditPrev')?.addEventListener('click', () => loadAudit(body, Math.max(0, offset - size)));
+    holder.querySelector('#auditNext')?.addEventListener('click', () => loadAudit(body, offset + size));
   } catch (error) {
     holder.innerHTML = `<div class="cs-error">${esc(error.message || '加载失败')}</div>`;
   }

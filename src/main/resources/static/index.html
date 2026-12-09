@@ -6,6 +6,7 @@
 <title>AgentChat · 智能对话</title>
 <link rel="stylesheet" href="/css/app.css">
 <link rel="stylesheet" href="/css/console.css">
+<link rel="stylesheet" href="/css/ops.css">
 </head>
 <body>
 <div class="app">
@@ -24,6 +25,7 @@
     <div class="sidebar-footer">
       <button class="icon-btn" id="btnTheme" type="button" title="切换主题">🌙</button>
       <button class="icon-btn" id="btnKnowledge" type="button" title="知识库">📚</button>
+      <button class="icon-btn" id="btnOps" type="button" title="任务中心（长时任务与故障监控）">🛰️</button>
       <button class="icon-btn" id="btnAdmin" type="button" title="管理控制台">⚙️</button>
       <span class="footer-note">知识库 · MCP · 技能</span>
     </div>
@@ -133,6 +135,35 @@
     </header>
     <div class="console-body" id="consoleBody"></div>
   </main>
+</div>
+
+<div class="ops" id="ops" hidden>
+  <header class="ops-head">
+    <div class="ops-head-text">
+      <h1>任务中心</h1>
+      <p>长时任务 · 故障监控 · 处置审批</p>
+    </div>
+    <nav class="ops-tabs" id="opsTabs">
+      <button type="button" data-tab="overview" class="active">概览</button>
+      <button type="button" data-tab="tasks">任务</button>
+      <button type="button" data-tab="incidents">事件</button>
+      <button type="button" data-tab="approvals">审批</button>
+    </nav>
+    <div class="ops-actions">
+      <button class="ops-bell icon-btn" id="opsBell" type="button" title="通知">🔔</button>
+      <button class="btn-sm" id="opsRefresh" type="button">刷新</button>
+      <button class="btn-sm" id="opsClose" type="button" title="关闭（Esc）">关闭</button>
+    </div>
+  </header>
+  <div class="ops-body" id="opsBody"></div>
+  <div class="ops-mask" id="opsMask" hidden></div>
+  <aside class="ops-drawer" id="opsDrawer" hidden>
+    <header>
+      <b>通知</b>
+      <button id="opsDrawerClose" type="button" title="关闭">×</button>
+    </header>
+    <div class="list" id="opsDrawerList"></div>
+  </aside>
 </div>
 
 <script src="/js/marked.min.js"></script>

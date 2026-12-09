@@ -1,5 +1,6 @@
 package com.cetc28.controller;
 
+import com.cetc28.identity.DomainRepository;
 import com.cetc28.identity.KnowledgeScopeService;
 import com.cetc28.rag.KnowledgeBaseService;
 import com.cetc28.rag.KnowledgeEditService;
@@ -60,6 +61,9 @@ public class KnowledgeController {
     @Autowired
     private KnowledgeIngestService ingestService;
 
+    @Autowired
+    private DomainRepository domainRegistry;
+
     @PostMapping("/upload")
     public Map<String, Object> uploadFile(@RequestParam("file") MultipartFile file,
                                           @RequestParam(required = false) String domain,
@@ -70,6 +74,8 @@ public class KnowledgeController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
                     "无权向知识域「" + target + "」上传文档");
         }
+        // 上传到新域时自动登记，管理端"知识域"列表即可立即看到。
+        domainRegistry.ensure(target, target, null, false, System.currentTimeMillis());
         Map<String, Object> resp = new LinkedHashMap<>();
         if (ingestService.enabled()) {
             // 异步入库：上传立即返回，解析/切块/向量化在后台队列里按序执行（对低算力 embedding 友好）

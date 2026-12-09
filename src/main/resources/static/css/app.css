@@ -1111,3 +1111,21 @@ pre:hover .code-copy { opacity: 1; }
   .form-grid { grid-template-columns: 1fr; }
 }
 
+.cs-audit-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 2px 0;
+}
+
+.cs-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 2px 0;
+}
+
+
+

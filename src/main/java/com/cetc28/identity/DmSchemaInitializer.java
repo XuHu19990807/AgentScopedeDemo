@@ -34,12 +34,16 @@ public class DmSchemaInitializer implements ApplicationRunner {
     private final IdentityProperties properties;
     private final UserRepository users;
     private final RoleRepository roles;
+    private final DomainRepository domains;
     private final PasswordHasher passwordHasher;
 
     @Value("${app.auth.bootstrap-admin.username:admin}")
     private String bootstrapUsername;
     @Value("${app.auth.bootstrap-admin.password:admin123}")
     private String bootstrapPassword;
+    /** 长时任务模块表结构是否随启动初始化。 */
+    @Value("${ops.enabled:true}")
+    private boolean opsEnabled;
 
     private volatile boolean schemaReady = false;
     private volatile String lastError = null;
@@ -48,11 +52,13 @@ public class DmSchemaInitializer implements ApplicationRunner {
                                IdentityProperties properties,
                                UserRepository users,
                                RoleRepository roles,
+                               DomainRepository domains,
                                PasswordHasher passwordHasher) {
         this.jdbc = jdbc;
         this.properties = properties;
         this.users = users;
         this.roles = roles;
+        this.domains = domains;
         this.passwordHasher = passwordHasher;
     }
 
@@ -63,8 +69,14 @@ public class DmSchemaInitializer implements ApplicationRunner {
             return;
         }
         try {
-            executeSchema();
+            executeSchema("db/dm-schema.sql");
+            if (opsEnabled) {
+                executeSchema("db/ops-schema.sql");
+            } else {
+                log.info("长时任务模块已关闭（ops.enabled=false），跳过 OPS_* 表初始化");
+            }
             seedRoles();
+            seedDefaultDomain();
             seedBootstrapAdmin();
             schemaReady = true;
             log.info("用户体系数据表就绪（schema={}）", jdbc.queryForObject("SELECT USER FROM DUAL", String.class));
@@ -82,8 +94,8 @@ public class DmSchemaInitializer implements ApplicationRunner {
         return lastError;
     }
 
-    private void executeSchema() throws Exception {
-        List<String> statements = loadStatements();
+    private void executeSchema(String resource) throws Exception {
+        List<String> statements = loadStatements(resource);
         int created = 0;
         for (String statement : statements) {
             try {
@@ -97,11 +109,11 @@ public class DmSchemaInitializer implements ApplicationRunner {
                 }
             }
         }
-        log.info("用户体系 DDL 执行完成：{} 条语句，本次新建/变更 {} 条", statements.size(), created);
+        log.info("{} DDL 执行完成：{} 条语句，本次新建/变更 {} 条", resource, statements.size(), created);
     }
 
-    private List<String> loadStatements() throws Exception {
-        try (InputStream input = new ClassPathResource("db/dm-schema.sql").getInputStream()) {
+    private List<String> loadStatements(String resource) throws Exception {
+        try (InputStream input = new ClassPathResource(resource).getInputStream()) {
             String sql = new String(input.readAllBytes(), StandardCharsets.UTF_8);
             StringBuilder cleaned = new StringBuilder();
             for (String line : sql.split("\\R")) {
@@ -121,6 +133,15 @@ public class DmSchemaInitializer implements ApplicationRunner {
         long now = System.currentTimeMillis();
         ensureRole(UserRole.ADMIN_CODE, "管理员", "系统管理员：可管理用户、角色与知识授权", now);
         ensureRole(UserRole.USER_CODE, "普通用户", "默认角色：仅能使用对话与已授权知识", now);
+    }
+
+    private void seedDefaultDomain() {
+        try {
+            domains.ensure(KnowledgeDomain.DEFAULT_KEY, "默认域", "系统内置知识域，未指定域的文档归属这里", true,
+                    System.currentTimeMillis());
+        } catch (Exception e) {
+            log.warn("内置知识域初始化失败（表可能尚未创建）: {}", e.getMessage());
+        }
     }
 
     private void ensureRole(String code, String name, String description, long now) {

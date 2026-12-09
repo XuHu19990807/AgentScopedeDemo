@@ -154,6 +154,10 @@ String token = body + "." + sig;
 知识库文档上传时的 `domain` 就是授权粒度；建议按业务域命名（如 `default`、`equipment`、`finance`），
 在管理台「知识库」上传时填写，再在「用户与角色」里授权。
 
+知识域注册表 `KB_DOMAIN`（`DOMAIN_KEY`/`DOMAIN_NAME`/`DESCRIPTION`/`BUILT_IN`）只负责展示名与描述：
+首次启动自动登记 `default`；上传文档到新域时自动登记；管理台「用户与角色 → 知识域」支持新增、改名/描述、删除。
+删除时若域下仍有文档会被拒绝（`409`），内置域与 `default` 不可删除；改名不改变检索标识。
+
 ## 6. 画像、记忆与个性化
 
 - 每轮成功对话后 `UserProfileService.recordTurn` 记录：累计轮次、最近模式/模型、问题关键词计数（最多 40 个主题）。
@@ -198,18 +202,22 @@ String token = body + "." + sig;
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET/POST | `/api/admin/identity/users` | 列表（`query/limit/offset`）/ 新建 |
+| GET/POST | `/api/admin/identity/users` | 列表（`query/limit/offset`，返回 `total/items`）/ 新建 |
+| GET | `/api/admin/identity/users/{id}` | 单个用户详情（编辑弹窗使用，避免全量拉列表） |
 | PATCH | `/api/admin/identity/users/{id}` | 改昵称、邮箱、电话、启用状态 |
 | PUT | `/api/admin/identity/users/{id}/password` | 重置密码（旧会话失效） |
 | PUT | `/api/admin/identity/users/{id}/roles` | 设置角色（`{roles:[code]}`） |
 | PUT | `/api/admin/identity/users/{id}/domains` | 设置直接授权知识域（`{domains:[domain]}`） |
-| DELETE | `/api/admin/identity/users/{id}` | 软删除（停用 + 清授权） |
+| DELETE | `/api/admin/identity/users/{id}` | 物理删除（账号/角色/授权/画像记忆/会话一并清理） |
 | GET | `/api/admin/identity/users/{id}/profile` | 指定用户画像 |
 | GET/POST | `/api/admin/identity/roles` | 角色列表 / 新建 |
 | PATCH/DELETE | `/api/admin/identity/roles/{id}` | 改名/描述 / 删除（内置或有成员时拒绝） |
 | PUT | `/api/admin/identity/roles/{id}/domains` | 角色知识域 |
-| GET | `/api/admin/identity/domains` | 知识域清单（含文件/分段统计） |
-| GET | `/api/admin/identity/audit?limit=100` | 审计日志（最多 500） |
+| GET | `/api/admin/identity/domains` | 知识域清单（注册表 + 文档/分段/授权统计） |
+| POST | `/api/admin/identity/domains` | 新建知识域（`{domain,name,description}`，标识仅字母/数字/`_`/`.`/`-`，最长 64） |
+| PATCH | `/api/admin/identity/domains/{domain}` | 修改展示名与描述（标识不可改，检索过滤依赖它） |
+| DELETE | `/api/admin/identity/domains/{domain}` | 删除知识域（内置/default 或域下仍有文档时拒绝，删除会级联清理该域授权） |
+| GET | `/api/admin/identity/audit?limit=20&offset=0` | 审计日志分页（按时间倒序；`limit` ≤200，返回 `total/limit/offset/items`） |
 
 ## 9. 配置
 
@@ -251,13 +259,19 @@ app:
     deny-all-when-unassigned: false
   embed:
     allowed-origins: ""       # 例：https://erp.example.com
+  audit:
+    retention-days: 90        # 0 表示不清理
+    cleanup-cron: "0 30 4 * * *"   # 每天 04:30（服务器时区）清理过期审计
 ```
+
+审计日志按创建时间倒序分页，`limit` 默认 20、上限 200；定时清理任务随应用启动，多实例同时运行结果幂等（按 `CREATED_AT < 截止时间` 删除）。
 
 环境变量（`deploy/env.conf`）：`DB_HOST DB_PORT DB_SCHEMA DB_USER DB_PASSWORD`、
 `AUTH_SESSION_TTL AUTH_COOKIE_NAME AUTH_ANONYMOUS AUTH_ADMIN_USERNAME AUTH_ADMIN_PASSWORD`、
 `AUTH_LOGIN_MAX_FAILURES AUTH_LOGIN_FAIL_WINDOW AUTH_SCHEMA_INIT`、
 `SSO_SHARED_SECRET SSO_TOLERANCE_SECONDS SSO_TRUSTED_HEADER SSO_USER_HEADER SSO_NAME_HEADER SSO_ROLES_HEADER SSO_DOMAINS_HEADER SSO_TRUSTED_PROXIES`、
-`KNOWLEDGE_DEFAULT_DOMAINS KNOWLEDGE_DENY_ALL EMBED_ALLOWED_ORIGINS`。
+`KNOWLEDGE_DEFAULT_DOMAINS KNOWLEDGE_DENY_ALL EMBED_ALLOWED_ORIGINS`、
+`AUDIT_RETENTION_DAYS AUDIT_CLEANUP_CRON`。
 
 ## 10. 部署与初始化
 

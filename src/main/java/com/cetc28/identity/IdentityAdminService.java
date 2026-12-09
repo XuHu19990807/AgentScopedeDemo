@@ -1,8 +1,12 @@
 package com.cetc28.identity;
 
+import com.cetc28.chat.ChatFileService;
+import com.cetc28.chat.ConversationStore;
 import com.cetc28.rag.KnowledgeBaseService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -33,31 +37,44 @@ public class IdentityAdminService {
     private final UserRepository users;
     private final RoleRepository roles;
     private final GrantRepository grants;
+    private final DomainRepository domains;
     private final AuditRepository audit;
     private final PasswordHasher hasher;
     private final KnowledgeBaseService knowledgeBase;
     private final KnowledgeScopeService scope;
     private final AuthService authService;
     private final UserProfileService profileService;
+    private final ConversationStore conversations;
+    private final ChatFileService chatFiles;
+
+    /** 审计日志保留天数；<=0 表示不自动清理。 */
+    @Value("${app.audit.retention-days:90}")
+    private int auditRetentionDays = 90;
 
     public IdentityAdminService(UserRepository users,
                                 RoleRepository roles,
                                 GrantRepository grants,
+                                DomainRepository domains,
                                 AuditRepository audit,
                                 PasswordHasher hasher,
                                 KnowledgeBaseService knowledgeBase,
                                 KnowledgeScopeService scope,
                                 AuthService authService,
-                                UserProfileService profileService) {
+                                UserProfileService profileService,
+                                ConversationStore conversations,
+                                ChatFileService chatFiles) {
         this.users = users;
         this.roles = roles;
         this.grants = grants;
+        this.domains = domains;
         this.audit = audit;
         this.hasher = hasher;
         this.knowledgeBase = knowledgeBase;
         this.scope = scope;
         this.authService = authService;
         this.profileService = profileService;
+        this.conversations = conversations;
+        this.chatFiles = chatFiles;
     }
 
     /* ---------------- 用户 ---------------- */
@@ -73,6 +90,12 @@ public class IdentityAdminService {
         payload.put("total", users.count(query));
         payload.put("items", items);
         return payload;
+    }
+
+    public Map<String, Object> userView(String userId) {
+        UserAccount user = users.findById(userId)
+                .orElseThrow(() -> IdentityException.notFound("用户不存在"));
+        return userView(user);
     }
 
     public Map<String, Object> userView(UserAccount user) {
@@ -151,6 +174,10 @@ public class IdentityAdminService {
         if (!keepsAdmin && isLastAdmin(userId)) {
             throw IdentityException.conflict("不能移除唯一管理员的管理员角色");
         }
+        // 管理员把自己降级会立即失去管理台访问权，容易表现为“保存后界面进不去”，要求由其他管理员操作。
+        if (!keepsAdmin && actorId != null && actorId.equals(userId)) {
+            throw IdentityException.conflict("不能移除自己的管理员角色，请让其他管理员操作");
+        }
         users.replaceUserRoles(userId, ids, System.currentTimeMillis());
         scope.invalidate(userId);
         audit(actorId, "user_roles", userId, String.join(",", roleCodes == null ? List.of() : roleCodes));
@@ -169,15 +196,29 @@ public class IdentityAdminService {
     public void deleteUser(String userId, String actorId) {
         UserAccount user = users.findById(userId)
                 .orElseThrow(() -> IdentityException.notFound("用户不存在: " + userId));
+        if (actorId != null && actorId.equals(userId)) {
+            throw IdentityException.conflict("不能删除当前登录的账号，请让其他管理员操作");
+        }
         if (UserAccount.SOURCE_LOCAL.equals(user.source()) && isLastAdmin(userId)) {
             throw IdentityException.conflict("不能删除唯一的管理员账号");
         }
         authService.revokeSessions(userId);
+        try {
+            chatFiles.deleteByUser(userId);
+        } catch (Exception e) {
+            log.warn("清理用户会话附件失败 uid={}: {}", userId, e.getMessage());
+        }
+        try {
+            conversations.deleteAll(userId);
+        } catch (Exception e) {
+            log.warn("清理用户会话失败 uid={}: {}", userId, e.getMessage());
+        }
         grants.deleteBySubject(GrantRepository.SUBJECT_USER, userId);
         users.replaceUserRoles(userId, List.of(), System.currentTimeMillis());
-        users.setEnabled(userId, false, System.currentTimeMillis());
+        profileService.deleteAll(userId);
+        users.deleteById(userId);
         scope.invalidate(userId);
-        audit(actorId, "user_delete", userId, "login=" + user.loginName());
+        audit(actorId, "user_delete", userId, "login=" + user.loginName() + ",hard=true");
     }
 
     /* ---------------- 角色 ---------------- */
@@ -252,37 +293,164 @@ public class IdentityAdminService {
 
     /* ---------------- 知识域与审计 ---------------- */
 
-    /** 知识域清单：知识库中实际存在的域 ∪ 已被授予的域，附带文件/分片统计。 */
+    /** 知识域清单：注册表 ∪ 文档实际域 ∪ 已授权域，附带文件/分片/授权统计。 */
     public List<Map<String, Object>> listDomains() {
         Map<String, int[]> stats = new TreeMap<>();
         try {
-            for (KnowledgeBaseService.FileMeta meta : knowledgeBase.listUploadedFiles()) {
+            // 只读 Redis 中的元数据，避免 listUploadedFiles() 在元数据缺失时回源 Milvus 重建（大库会阻塞很久）。
+            for (KnowledgeBaseService.FileMeta meta : knowledgeBase.allFileMetas()) {
                 String domain = meta.effectiveDomain();
                 int[] value = stats.computeIfAbsent(domain, key -> new int[2]);
                 value[0] += 1;
                 value[1] += meta.chunkCount();
             }
         } catch (Exception e) {
-            log.warn("读取知识库文件清单失败，仅返回已授权域: {}", e.getMessage());
+            log.warn("读取知识库文件清单失败，仅返回已注册/已授权域: {}", e.getMessage());
         }
-        for (String domain : grants.listDistinctDomains()) {
+        Map<String, KnowledgeDomain> registry = new LinkedHashMap<>();
+        try {
+            for (KnowledgeDomain domain : domains.list()) {
+                registry.put(domain.key(), domain);
+            }
+        } catch (Exception e) {
+            log.warn("读取知识域注册表失败: {}", e.getMessage());
+        }
+        Map<String, Long> grantCounts = new LinkedHashMap<>();
+        try {
+            for (KbGrant grant : grants.listAll()) {
+                if (grant.domain() != null && !grant.domain().isBlank()) {
+                    grantCounts.merge(grant.domain(), 1L, Long::sum);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("读取知识域授权失败: {}", e.getMessage());
+        }
+        for (String domain : registry.keySet()) {
             stats.computeIfAbsent(domain, key -> new int[2]);
         }
-        stats.computeIfAbsent("default", key -> new int[2]);
+        for (String domain : grantCounts.keySet()) {
+            stats.computeIfAbsent(domain, key -> new int[2]);
+        }
+        stats.computeIfAbsent(KnowledgeDomain.DEFAULT_KEY, key -> new int[2]);
 
         List<Map<String, Object>> items = new ArrayList<>();
         stats.forEach((domain, counts) -> {
+            KnowledgeDomain meta = registry.get(domain);
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("domain", domain);
+            item.put("name", meta != null && meta.name() != null && !meta.name().isBlank()
+                    ? meta.name() : domain);
+            item.put("description", meta == null ? null : meta.description());
+            item.put("builtIn", (meta != null && meta.builtIn())
+                    || KnowledgeDomain.DEFAULT_KEY.equals(domain));
             item.put("files", counts[0]);
             item.put("chunks", counts[1]);
+            item.put("grants", grantCounts.getOrDefault(domain, 0L));
+            item.put("createdAt", meta == null ? null : meta.createdAt());
+            item.put("updatedAt", meta == null ? null : meta.updatedAt());
             items.add(item);
         });
         return items;
     }
 
-    public List<AuditEntry> listAudit(int limit) {
-        return audit.list(Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500)));
+    public Map<String, Object> createDomain(String key, String name, String description, String actorId) {
+        String normalized = normalizeDomainKey(key);
+        if (domains.findByKey(normalized).isPresent()) {
+            throw IdentityException.conflict("知识域已存在: " + normalized);
+        }
+        long now = System.currentTimeMillis();
+        KnowledgeDomain domain = new KnowledgeDomain(normalized,
+                name == null || name.isBlank() ? normalized : name.trim(),
+                blankToNull(description), false, now, now);
+        domains.insert(domain);
+        audit(actorId, "domain_create", normalized, "name=" + domain.name());
+        return domainView(normalized);
+    }
+
+    public Map<String, Object> updateDomain(String key, String name, String description, String actorId) {
+        KnowledgeDomain domain = domains.findByKey(key)
+                .orElseThrow(() -> IdentityException.notFound("知识域不存在: " + key));
+        String nextName = name == null || name.isBlank() ? domain.name() : name.trim();
+        domains.update(key, nextName, blankToNull(description), System.currentTimeMillis());
+        audit(actorId, "domain_update", key, "name=" + nextName);
+        return domainView(key);
+    }
+
+    public void deleteDomain(String key, String actorId) {
+        KnowledgeDomain domain = domains.findByKey(key)
+                .orElseThrow(() -> IdentityException.notFound("知识域不存在: " + key));
+        if (domain.builtIn() || KnowledgeDomain.DEFAULT_KEY.equals(key)) {
+            throw IdentityException.forbidden("内置知识域不能删除");
+        }
+        long files = countFilesInDomain(key);
+        if (files > 0) {
+            throw IdentityException.conflict("该知识域下还有 " + files + " 个文档，请先删除或迁移文档");
+        }
+        long grantCount = grants.countByDomain(key);
+        grants.deleteByDomain(key);
+        domains.delete(key);
+        scope.invalidateAll();
+        audit(actorId, "domain_delete", key, "removedGrants=" + grantCount);
+    }
+
+    private Map<String, Object> domainView(String key) {
+        return listDomains().stream()
+                .filter(item -> key.equals(item.get("domain")))
+                .findFirst()
+                .orElseGet(LinkedHashMap::new);
+    }
+
+    private long countFilesInDomain(String key) {
+        try {
+            return knowledgeBase.allFileMetas().stream()
+                    .filter(meta -> key.equals(meta.effectiveDomain()))
+                    .count();
+        } catch (Exception e) {
+            log.warn("统计知识域文档失败 domain={}: {}", key, e.getMessage());
+            return 0;
+        }
+    }
+
+    private static String normalizeDomainKey(String key) {
+        String trimmed = key == null ? "" : key.trim();
+        if (trimmed.isEmpty()) throw IdentityException.badRequest("知识域标识不能为空");
+        if (trimmed.length() > 64) throw IdentityException.badRequest("知识域标识不能超过 64 个字符");
+        if (!trimmed.matches("[\\p{L}\\p{N}_.-]+")) {
+            throw IdentityException.badRequest("知识域标识只能包含中文、字母、数字、下划线、点和中划线");
+        }
+        return trimmed;
+    }
+
+    /** 审计日志分页：limit 1~200（默认 20），offset 从 0 开始。 */
+    public Map<String, Object> listAudit(int limit, int offset) {
+        int pageSize = Math.max(1, Math.min(limit <= 0 ? 20 : limit, 200));
+        int start = Math.max(0, offset);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("total", audit.count());
+        payload.put("limit", pageSize);
+        payload.put("offset", start);
+        payload.put("items", audit.list(pageSize, start));
+        return payload;
+    }
+
+    /** 定时清理过期审计日志；cron 与保留天数可在 application.yml / 环境变量中调整。 */
+    @Scheduled(cron = "${app.audit.cleanup-cron:0 30 4 * * *}")
+    public void cleanupAudit() {
+        if (auditRetentionDays <= 0) {
+            log.debug("审计日志自动清理已关闭（app.audit.retention-days<=0）");
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - auditRetentionDays * 86_400_000L;
+        try {
+            int removed = audit.deleteOlderThan(cutoff);
+            if (removed > 0) {
+                log.info("审计日志清理完成：删除 {} 条早于 {} 天前的记录", removed, auditRetentionDays);
+            } else {
+                log.debug("审计日志清理完成：没有早于 {} 天前的记录", auditRetentionDays);
+            }
+        } catch (Exception e) {
+            log.warn("审计日志清理失败（保留 {} 天）：{}", auditRetentionDays, e.getMessage());
+        }
     }
 
     public Map<String, Object> profileOf(String userId) {

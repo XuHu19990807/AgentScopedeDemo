@@ -2,6 +2,7 @@
 import { get, post, del, upload } from './api.js';
 import { escapeHtml } from './markdown.js';
 import { toast } from './console.js';
+import { pageSlice, bindPager, pagerHtml } from './pager.js';
 
 const ACCEPT = '.pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.csv,.tsv,.txt,.md,.markdown,.log,'
   + '.json,.jsonl,.yaml,.yml,.xml,.html,.htm,.sql,.properties,.ini,.conf,'
@@ -14,13 +15,21 @@ const state = {
   selected: null,
   page: 1,
   pageSize: 20,
+  docPage: 1,
+  docPageSize: 20,
   query: '',
   chunkPage: null,
   draggingChunk: null,
   draggingFile: null,
   pollTimer: null,
+  pollSince: 0,
   ingestTimer: null,
+  search: { query: '', domain: '', mode: 'hybrid', topK: '8' },
+  staleHintShown: false,
 };
+
+const POLL_MS = 3000;
+const POLL_MAX_MS = 10 * 60 * 1000;
 
 let root = null;
 
@@ -28,10 +37,15 @@ let root = null;
 
 export async function renderKnowledgeWorkbench(body) {
   root = body;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
   if (state.ingestTimer) {
     clearInterval(state.ingestTimer);
     state.ingestTimer = null;
   }
+  state.pollSince = 0;
   root.innerHTML = `
     <div class="kb">
       <section class="kb-side">
@@ -52,6 +66,7 @@ export async function renderKnowledgeWorkbench(body) {
           </select>
         </div>
         <div class="kb-doc-list" id="kbDocList"><div class="cs-loading">加载中…</div></div>
+        <div class="cs-pager" id="kbDocPager"></div>
       </section>
       <section class="kb-main" id="kbMain">
         <div class="kb-main-empty"><b>选择左侧文档</b>查看分段、编辑内容、启停与检索测试</div>
@@ -65,10 +80,12 @@ export async function renderKnowledgeWorkbench(body) {
 function bindSidebar() {
   root.querySelector('#kbDocSearch').addEventListener('input', (event) => {
     state.filter = event.target.value.trim().toLowerCase();
+    state.docPage = 1;
     renderDocList();
   });
   root.querySelector('#kbDomainFilter').addEventListener('change', (event) => {
     state.domain = event.target.value;
+    state.docPage = 1;
     renderDocList();
   });
   const input = root.querySelector('#kbFileInput');
@@ -93,11 +110,30 @@ function bindSidebar() {
     const files = Array.from(event.dataTransfer?.files || []);
     if (files.length) handleUploads(files);
   });
+
+  // 重试按钮用事件委托：轮询只打补丁、不重建列表时按钮依然可用
+  root.querySelector('#kbDocList').addEventListener('click', async (event) => {
+    const button = event.target.closest('.kb-doc-retry');
+    if (!button) return;
+    event.stopPropagation();
+    const filename = button.dataset.retry;
+    button.disabled = true;
+    try {
+      const data = await post(`/api/knowledge/files/${encodeURIComponent(filename)}/retry`, {});
+      toast((data && data.message) || '已提交重试');
+      await loadFiles({ refreshDetail: false });
+      scheduleIngestPolling();
+    } catch (error) {
+      toast(error.message || '重试失败', 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 /* ---------------- 文档列表 ---------------- */
 
-async function loadFiles(keepSelection = true) {
+async function loadFiles({ keepSelection = true, refreshDetail = true } = {}) {
   try {
     state.files = (await get('/api/knowledge/files')) || [];
   } catch (error) {
@@ -113,6 +149,7 @@ async function loadFiles(keepSelection = true) {
     state.selected = state.files[0].filename;
   }
   renderDocList();
+  if (!refreshDetail) return;          // 轮询只同步状态，不重建详情
   if (state.selected) await renderDocMain();
   else root.querySelector('#kbMain').innerHTML = '<div class="kb-main-empty"><b>还没有文档</b>上传文档后即可在这里管理分段与检索</div>';
 }
@@ -133,34 +170,18 @@ function renderDocList() {
     if (state.domain && (file.domain || 'default') !== state.domain) return false;
     return !keyword || file.filename.toLowerCase().includes(keyword);
   });
-  root.querySelector('#kbDocCount').textContent = `${state.files.length}`;
+  const pageSize = state.docPageSize;
+  const pages = Math.max(1, Math.ceil(visible.length / pageSize));
+  state.docPage = Math.min(Math.max(1, state.docPage), pages);
+  const pageItems = pageSlice(visible, (state.docPage - 1) * pageSize, pageSize);
+  root.querySelector('#kbDocCount').textContent = `${visible.length}`;
   if (!visible.length) {
     list.innerHTML = `<div class="cs-empty">${state.files.length ? '没有匹配的文档' : '暂无文档'}</div>`;
+    renderDocPager(visible.length);
     return;
   }
-  list.innerHTML = visible.map((file) => {
-    const status = file.status || 'READY';
-    const progress = Math.max(0, Math.min(100, file.progress || 0));
-    const badge = status === 'PROCESSING'
-      ? `<span class="kb-status processing">处理中 ${progress}%</span>`
-      : status === 'FAILED'
-        ? `<span class="kb-status failed" title="${escapeHtml(file.error || '处理失败')}">失败</span>`
-        : '';
-    const bar = status === 'PROCESSING'
-      ? `<div class="kb-progress"><i style="width:${progress}%"></i></div>` : '';
-    const retry = status === 'FAILED'
-      ? `<button class="kb-doc-retry" data-retry="${escapeHtml(file.filename)}" title="用原文重新入库">重试</button>` : '';
-    return `
-    <div class="kb-doc ${file.filename === state.selected ? 'active' : ''} ${status === 'FAILED' ? 'failed' : ''}" data-doc="${escapeHtml(file.filename)}" draggable="true">
-      <span class="kb-doc-handle" title="拖拽排序">⋮⋮</span>
-      <div class="kb-doc-main">
-        <div class="kb-doc-name" title="${escapeHtml(file.filename)}">${escapeHtml(file.filename)}</div>
-        <div class="kb-doc-meta"><span class="kb-chip">${escapeHtml(file.domain || 'default')}</span>${file.chunkCount || 0} 段${file.disabledCount ? ` · 停用 ${file.disabledCount}` : ''} · ${Math.round((file.fileSize || 0) / 1024)} KB ${badge}</div>
-        ${bar}
-      </div>
-      ${retry}
-    </div>`;
-  }).join('');
+  list.innerHTML = pageItems.map((file) => docRowHtml(file)).join('');
+  renderDocPager(visible.length);
 
   list.querySelectorAll('.kb-doc').forEach((row) => {
     row.addEventListener('click', async () => {
@@ -201,34 +222,160 @@ function renderDocList() {
     });
   });
 
-  list.querySelectorAll('.kb-doc-retry').forEach((button) => {
-    button.addEventListener('click', async (event) => {
-      event.stopPropagation();
-      const filename = button.dataset.retry;
-      button.disabled = true;
-      try {
-        const data = await post(`/api/knowledge/files/${encodeURIComponent(filename)}/retry`, {});
-        toast((data && data.message) || '已提交重试');
-        await loadFiles();
-      } catch (error) {
-        toast(error.message || '重试失败', 'error');
-      } finally {
-        button.disabled = false;
-      }
-    });
-  });
   scheduleIngestPolling();
 }
 
-/** 有文件在后台处理时，每 2 秒刷新一次列表（不做整页重建）。 */
+/* ---------------- 文档行：渲染与局部打补丁 ---------------- */
+
+function docRowHtml(file) {
+  const failed = (file.status || 'READY') === 'FAILED';
+  return `
+    <div class="kb-doc ${file.filename === state.selected ? 'active' : ''} ${failed ? 'failed' : ''}" data-doc="${escapeHtml(file.filename)}" draggable="true">
+      <span class="kb-doc-handle" title="拖拽排序">⋮⋮</span>
+      <div class="kb-doc-main">${docMainHtml(file)}</div>
+      ${docRetryHtml(file)}
+    </div>`;
+}
+
+function docMainHtml(file) {
+  const status = file.status || 'READY';
+  const progress = Math.max(0, Math.min(100, file.progress || 0));
+  const badge = status === 'PROCESSING'
+    ? `<span class="kb-status processing">处理中 ${progress}%</span>`
+    : status === 'FAILED'
+      ? `<span class="kb-status failed" title="${escapeHtml(file.error || '处理失败')}">失败</span>`
+      : '';
+  const bar = status === 'PROCESSING'
+    ? `<div class="kb-progress"><i style="width:${progress}%"></i></div>` : '';
+  return `
+    <div class="kb-doc-name" title="${escapeHtml(file.filename)}">${escapeHtml(file.filename)}</div>
+    <div class="kb-doc-meta"><span class="kb-chip">${escapeHtml(file.domain || 'default')}</span>${file.chunkCount || 0} 段${file.disabledCount ? ` · 停用 ${file.disabledCount}` : ''} · ${Math.round((file.fileSize || 0) / 1024)} KB ${badge}</div>
+    ${bar}`;
+}
+
+function docRetryHtml(file) {
+  if ((file.status || 'READY') !== 'FAILED') return '';
+  return `<button class="kb-doc-retry" data-retry="${escapeHtml(file.filename)}" title="用原文重新入库">重试</button>`;
+}
+
+/** 只更新单行状态徽章/进度/重试按钮，不重建列表、不动详情。 */
+function patchDocRow(file) {
+  const list = root?.querySelector('#kbDocList');
+  if (!list) return;
+  const row = Array.from(list.querySelectorAll('.kb-doc')).find((node) => node.dataset.doc === file.filename);
+  if (!row) return;
+  row.classList.toggle('failed', (file.status || 'READY') === 'FAILED');
+  const mainEl = row.querySelector('.kb-doc-main');
+  if (mainEl) mainEl.innerHTML = docMainHtml(file);
+  row.querySelector('.kb-doc-retry')?.remove();
+  if ((file.status || 'READY') === 'FAILED') row.insertAdjacentHTML('beforeend', docRetryHtml(file));
+}
+
+function sameFilenameOrder(next) {
+  if (next.length !== state.files.length) return false;
+  for (let i = 0; i < next.length; i += 1) {
+    if (next[i].filename !== state.files[i].filename) return false;
+  }
+  return true;
+}
+
+function renderDocPager(total) {
+  const pager = root.querySelector('#kbDocPager');
+  if (!pager) return;
+  const offset = (state.docPage - 1) * state.docPageSize;
+  pager.innerHTML = pagerHtml({ total, pageSize: state.docPageSize, offset, unit: '篇文档' });
+  bindPager(pager, {
+    total,
+    pageSize: state.docPageSize,
+    offset,
+    onChange: (nextOffset) => {
+      state.docPage = Math.floor(nextOffset / state.docPageSize) + 1;
+      renderDocList();
+    },
+  });
+}
+
+/** 有文件在后台处理时，每 3 秒只同步状态；不重建列表、不重建详情。 */
 function scheduleIngestPolling() {
   if (state.pollTimer) return;
-  if (!state.files.some((file) => (file.status || 'READY') === 'PROCESSING')) return;
-  state.pollTimer = setTimeout(async () => {
-    state.pollTimer = null;
-    if (!document.body.contains(root)) return;
-    await loadFiles();
-  }, 2000);
+  const processing = state.files.some((file) => (file.status || 'READY') === 'PROCESSING');
+  if (!processing) {
+    state.pollSince = 0;
+    return;
+  }
+  if (!state.pollSince) state.pollSince = Date.now();
+  if (Date.now() - state.pollSince > POLL_MAX_MS) {
+    state.pollSince = 0;
+    toast('入库状态刷新已持续 10 分钟，已暂停轮询；可点「刷新」重新获取', 'error');
+    return;
+  }
+  state.pollTimer = setTimeout(pollIngest, POLL_MS);
+}
+
+async function pollIngest() {
+  state.pollTimer = null;
+  if (!root || !document.body.contains(root) || document.hidden) {
+    scheduleIngestPolling();      // 控制台不可见时跳过本轮，保留定时器
+    return;
+  }
+  const before = statusOf(state.selected);
+  try {
+    await syncStatuses();
+  } catch (_) {
+    showStaleHint('状态刷新失败，稍后自动重试');
+  }
+  handleSelectedTransition(before, statusOf(state.selected));
+  scheduleIngestPolling();
+}
+
+function statusOf(filename) {
+  if (!filename) return null;
+  const file = state.files.find((item) => item.filename === filename);
+  return file ? (file.status || 'READY') : null;
+}
+
+/** 拉一次列表，只打补丁；仅当文件名集合/顺序变化时才重建列表。 */
+async function syncStatuses() {
+  const next = (await get('/api/knowledge/files')) || [];
+  const orderChanged = !sameFilenameOrder(next);
+  state.files = next;
+  if (state.selected && !next.some((file) => file.filename === state.selected)) {
+    state.selected = null;
+  }
+  if (orderChanged) renderDocList();
+  else next.forEach((file) => patchDocRow(file));
+  if (!next.some((file) => (file.status || 'READY') === 'PROCESSING')) state.pollSince = 0;
+}
+
+/** 只有当前选中文档的状态发生变化时才刷新详情。 */
+function handleSelectedTransition(before, after) {
+  if (!after || before === after) return;
+  if (after === 'PROCESSING' || before === 'PROCESSING') refreshDetailAfterIngest();
+}
+
+function refreshDetailAfterIngest() {
+  const drawer = document.getElementById('kbDrawer');
+  if (drawer?.classList.contains('show') && drawer.dataset.dirty === '1') {
+    showStaleHint('文档状态已更新，但你正在编辑分段；保存或关闭编辑后会自动刷新');
+    return;
+  }
+  clearStaleHint();
+  renderDocMain({ silent: true });
+}
+
+function showStaleHint(message) {
+  const main = root?.querySelector('#kbMain');
+  if (!main) return;
+  let hint = main.querySelector('[data-stale-hint]');
+  if (!hint) {
+    main.insertAdjacentHTML('afterbegin', '<div class="kb-processing-hint stale" data-stale-hint></div>');
+    hint = main.querySelector('[data-stale-hint]');
+  }
+  hint.textContent = message || '状态刷新失败，稍后自动重试';
+}
+
+function clearStaleHint() {
+  root?.querySelector('#kbMain [data-stale-hint]')?.remove();
 }
 
 async function persistFileOrder(order) {
@@ -277,7 +424,12 @@ async function handleUploads(files) {
       status.textContent = error.message || '上传失败';
     }
   }
-  await loadFiles();
+  // 保留用户当前查看的文档：只有原本没选中、或本次上传覆盖了当前文档时才重绘详情
+  const hadSelection = Boolean(state.selected);
+  const touchedSelected = state.selected
+    ? files.some((file) => file.name === state.selected)
+    : false;
+  await loadFiles({ refreshDetail: !hadSelection || touchedSelected });
   setTimeout(() => {
     container.querySelectorAll('.kb-upload-item').forEach((node) => {
       if (!node.classList.contains('err')) node.remove();
@@ -287,11 +439,23 @@ async function handleUploads(files) {
 
 /* ---------------- 文档主区 ---------------- */
 
-async function renderDocMain() {
+async function renderDocMain({ silent = false } = {}) {
   const main = root.querySelector('#kbMain');
   const filename = state.selected;
   if (!filename) return;
-  main.innerHTML = '<div class="cs-loading">加载分段…</div>';
+  const snapshot = captureDetailState();
+  const meta = state.files.find((file) => file.filename === filename) || {};
+
+  // 处理中：渲染一次占位，不请求分段，避免反复显示“没有匹配的分段”
+  if ((meta.status || 'READY') === 'PROCESSING') {
+    clearStaleHint();
+    main.innerHTML = processingHtml(filename, meta);
+    bindDocActions(filename);
+    restoreDetailState(snapshot);
+    return;
+  }
+
+  if (!silent) main.innerHTML = '<div class="cs-loading">加载分段…</div>';
   let pageData;
   try {
     pageData = await fetchPage(filename, state.page, state.pageSize, state.query);
@@ -300,9 +464,11 @@ async function renderDocMain() {
     return;
   }
   state.chunkPage = pageData;
-  const meta = state.files.find((file) => file.filename === filename) || {};
+  const search = snapshot.search;
 
   main.innerHTML = `
+    ${(meta.status || 'READY') === 'FAILED'
+      ? `<div class="kb-processing-hint failed">上次处理失败：${escapeHtml(meta.error || '未知原因')}；可在左侧点「重试」用原文重新入库。</div>` : ''}
     <div class="kb-doc-head">
       <div class="kb-doc-title">
         <h2>${escapeHtml(filename)}</h2>
@@ -349,17 +515,17 @@ async function renderDocMain() {
     <section class="cs-card" style="margin-top:18px">
       <div class="cs-card-head"><h2>检索测试</h2><span class="cs-sub">BM25 + 向量 RRF（hybrid）</span></div>
       <div class="cs-inline">
-        <input class="cs-input" id="kbSearchQuery" placeholder="输入问题，验证召回效果…" style="flex:1;min-width:200px">
-        <input class="cs-input" id="kbSearchDomain" placeholder="域（可选）" style="max-width:140px">
+        <input class="cs-input" id="kbSearchQuery" placeholder="输入问题，验证召回效果…" style="flex:1;min-width:200px" value="${escapeHtml(search.query || '')}">
+        <input class="cs-input" id="kbSearchDomain" placeholder="域（可选）" style="max-width:140px" value="${escapeHtml(search.domain || '')}">
         <select class="cs-select" id="kbSearchMode">
-          <option value="hybrid">混合</option>
-          <option value="bm25">BM25</option>
-          <option value="vector">向量</option>
+          <option value="hybrid" ${search.mode === 'hybrid' ? 'selected' : ''}>混合</option>
+          <option value="bm25" ${search.mode === 'bm25' ? 'selected' : ''}>BM25</option>
+          <option value="vector" ${search.mode === 'vector' ? 'selected' : ''}>向量</option>
         </select>
         <select class="cs-select" id="kbSearchTopK">
-          <option value="5">5 条</option>
-          <option value="8" selected>8 条</option>
-          <option value="15">15 条</option>
+          <option value="5" ${search.topK === '5' ? 'selected' : ''}>5 条</option>
+          <option value="8" ${search.topK === '8' ? 'selected' : ''}>8 条</option>
+          <option value="15" ${search.topK === '15' ? 'selected' : ''}>15 条</option>
         </select>
         <button class="btn primary btn-sm" id="kbSearchBtn">检索</button>
       </div>
@@ -369,6 +535,65 @@ async function renderDocMain() {
   bindDocActions(filename);
   bindChunkList(filename);
   bindSearch();
+  restoreDetailState(snapshot);
+}
+
+/** 文档处理中：只渲染占位与进度，不请求分段接口。 */
+function processingHtml(filename, meta) {
+  const progress = Math.max(0, Math.min(100, meta.progress || 0));
+  return `
+    <div class="kb-doc-head">
+      <div class="kb-doc-title">
+        <h2>${escapeHtml(filename)}</h2>
+        <p>
+          <span>处理中 ${progress}%</span>
+          <span>${Math.round((meta.fileSize || 0) / 1024)} KB</span>
+          <span class="cs-mono">docId ${escapeHtml(meta.docId || '')}</span>
+        </p>
+      </div>
+      <div class="kb-actions">
+        <button class="btn-sm danger" data-act="delete">删除</button>
+      </div>
+    </div>
+    <div class="kb-processing-hint">文档正在后台解析与向量化（${progress}%），完成后会自动刷新分段，无需手动操作。</div>
+    <div class="kb-progress" style="max-width:420px"><i style="width:${progress}%"></i></div>
+    <div class="cs-hint" style="margin-top:12px">处理期间可以先看其他文档，或直接关闭页面——入库会在服务端继续执行。</div>`;
+}
+
+/** 记录详情区可恢复的交互状态（滚动、检索测试输入、抽屉编辑态）。 */
+function captureDetailState() {
+  const main = root?.querySelector('#kbMain');
+  const search = { ...state.search };
+  if (main) {
+    const query = main.querySelector('#kbSearchQuery');
+    if (query) {
+      search.query = query.value;
+      search.domain = main.querySelector('#kbSearchDomain')?.value || '';
+      search.mode = main.querySelector('#kbSearchMode')?.value || search.mode;
+      search.topK = main.querySelector('#kbSearchTopK')?.value || search.topK;
+    }
+  }
+  state.search = search;
+  const drawer = document.getElementById('kbDrawer');
+  return {
+    search,
+    mainScroll: main?.scrollTop || 0,
+    chunksScroll: main?.querySelector('#kbChunks')?.scrollTop || 0,
+    drawerOpen: Boolean(drawer?.classList.contains('show')),
+    drawerChunkId: drawer?.dataset.chunkId || '',
+    drawerDirty: drawer?.dataset.dirty === '1',
+  };
+}
+
+function restoreDetailState(snapshot) {
+  if (!snapshot) return;
+  const main = root?.querySelector('#kbMain');
+  if (!main) return;
+  requestAnimationFrame(() => {
+    main.scrollTop = snapshot.mainScroll;
+    const chunks = main.querySelector('#kbChunks');
+    if (chunks) chunks.scrollTop = snapshot.chunksScroll;
+  });
 }
 
 function chunkCard(item) {
@@ -397,7 +622,9 @@ function chunkCard(item) {
 
 function bindDocActions(filename) {
   const main = root.querySelector('#kbMain');
-  main.querySelector('[data-act="rename"]').addEventListener('click', async () => {
+  const on = (act, handler) => main.querySelector(`[data-act="${act}"]`)?.addEventListener('click', handler);
+
+  on('rename', async () => {
     const next = window.prompt('新的文件名', filename);
     if (!next || next.trim() === filename) return;
     try {
@@ -410,7 +637,7 @@ function bindDocActions(filename) {
     }
   });
 
-  main.querySelector('[data-act="reparse"]').addEventListener('click', async () => {
+  on('reparse', async () => {
     if (!window.confirm('重新解析会用原文重新切分并重新向量化，当前对该文件的编辑与停用状态将被覆盖，继续？')) return;
     main.classList.add('busy');
     try {
@@ -424,15 +651,15 @@ function bindDocActions(filename) {
     }
   });
 
-  main.querySelector('[data-act="original"]').addEventListener('click', () => openOriginal(filename));
+  on('original', () => openOriginal(filename));
 
-  main.querySelector('[data-act="delete"]').addEventListener('click', async () => {
+  on('delete', async () => {
     if (!window.confirm(`删除「${filename}」及其全部分段？`)) return;
     try {
       await del(`/api/knowledge/files/${encodeURIComponent(filename)}`);
       toast('已删除');
       state.selected = null;
-      await loadFiles(false);
+      await loadFiles({ keepSelection: false });
     } catch (error) {
       toast(error.message || '删除失败', 'error');
     }
@@ -625,8 +852,10 @@ function ensureDrawer() {
   return drawer;
 }
 
-function openDrawer({ title, bodyHtml, footHtml }) {
+function openDrawer({ title, bodyHtml, footHtml, chunkId }) {
   const drawer = ensureDrawer();
+  drawer.dataset.chunkId = chunkId || '';
+  drawer.dataset.dirty = '';
   drawer.querySelector('#kbDrawerTitle').textContent = title;
   drawer.querySelector('#kbDrawerBody').innerHTML = bodyHtml;
   drawer.querySelector('#kbDrawerFoot').innerHTML = footHtml || '';
@@ -637,6 +866,8 @@ function openDrawer({ title, bodyHtml, footHtml }) {
 function closeDrawer() {
   const drawer = document.getElementById('kbDrawer');
   if (!drawer) return;
+  drawer.dataset.dirty = '';
+  drawer.dataset.chunkId = '';
   drawer.classList.remove('show');
   setTimeout(() => {
     drawer.hidden = true;
@@ -648,6 +879,7 @@ async function openChunkDetail(chunkId) {
     const detail = await get(`/api/knowledge/chunk?chunkId=${encodeURIComponent(chunkId)}`);
     openDrawer({
       title: `分段 #${detail.index} · ${detail.filename}`,
+      chunkId,
       bodyHtml: `
         <div class="cs-kv">
           <div class="cs-kv-row"><span>状态</span><span>${detail.enabled ? '启用' : '停用'}</span></div>
@@ -677,6 +909,7 @@ async function openChunkEditor(chunkId, filename) {
   }
   openDrawer({
     title: `编辑分段 #${detail.index}`,
+    chunkId,
     bodyHtml: `
       <div class="kb-edit-meta">
         <span>${escapeHtml(detail.filename)} · ${escapeHtml(detail.headingPath || '（无标题）')}</span>
@@ -692,6 +925,8 @@ async function openChunkEditor(chunkId, filename) {
   const textarea = document.getElementById('kbEditorText');
   textarea.addEventListener('input', () => {
     document.getElementById('kbEditCount').textContent = `${textarea.value.length} 字符`;
+    const drawer = document.getElementById('kbDrawer');
+    if (drawer) drawer.dataset.dirty = '1';   // 有未保存修改时，状态轮询不覆盖抽屉
   });
   document.getElementById('kbEditorSave').addEventListener('click', async () => {
     const content = textarea.value.trim();

@@ -28,6 +28,11 @@ public class ChatMessage {
     public static final String STATUS_CANCELLED = "cancelled";
     public static final String STATUS_ERROR = "error";
 
+    public static final String KIND_TEXT = "text";
+    public static final String KIND_TASK_CARD = "task_card";
+    public static final String KIND_INCIDENT_CARD = "incident_card";
+    public static final String KIND_APPROVAL_CARD = "approval_card";
+
     /** 会话内序号，从 1 开始；Redis LIST 的下标即 seq - 1 */
     private long seq;
 
@@ -61,6 +66,14 @@ public class ChatMessage {
 
     /** chat | deep | orchestrate */
     private String mode;
+
+    /** 消息类型：text（默认）| task_card | incident_card | approval_card，前端据此渲染卡片。 */
+    @Builder.Default
+    private String kind = KIND_TEXT;
+
+    /** 卡片引用的实体（taskId/runId/incidentId/approvalId），前端点击可深链到任务中心。 */
+    @Builder.Default
+    private Map<String, Object> refs = new LinkedHashMap<>();
 
     /**
      * 助手消息回答所依据的知识库片段（K1、K2…）。旧消息为空列表。

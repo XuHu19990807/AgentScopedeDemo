@@ -91,6 +91,12 @@ public class AgentSystemConfig {
     private WorkflowTool workflowTool;
 
     @Autowired
+    private com.cetc28.ops.tool.OpsTaskTool opsTaskTool;
+
+    @Autowired
+    private com.cetc28.ops.tool.OpsQueryTool opsQueryTool;
+
+    @Autowired
     private McpHubService mcpHubService;
 
     @Autowired
@@ -255,10 +261,14 @@ public class AgentSystemConfig {
 
         Toolkit base = new Toolkit();
         registerCommonTools(base);
+        base.registerTool(opsTaskTool);
+        base.registerTool(opsQueryTool);
         groups.put(AgentBase.ToolGroup.BASE, base);
 
         Toolkit withMcp = new Toolkit();
         registerCommonTools(withMcp);
+        withMcp.registerTool(opsTaskTool);
+        withMcp.registerTool(opsQueryTool);
         registerMcpClients(withMcp);
         groups.put(AgentBase.ToolGroup.WITH_MCP, withMcp);
 
@@ -298,9 +308,19 @@ public class AgentSystemConfig {
         // 知识检索与文件分析仍只留在 KNOWLEDGE / FILE 组，保持隔离契约。
         Toolkit orchestrator = new Toolkit();
         registerCommonTools(orchestrator);
+        orchestrator.registerTool(opsTaskTool);
+        orchestrator.registerTool(opsQueryTool);
         registerMcpClients(orchestrator);
         orchestrator.registerAgentTool(dispatchAgentsTool);
         groups.put(AgentBase.ToolGroup.ORCHESTRATOR, orchestrator);
+
+        // OPS: 长时任务的诊断 Agent 专用。只给它"只读"能力（知识检索 + 任务查询），
+        // 写操作一律走 ActionService 的白名单动作，模型无法直接改设备/服务。
+        Toolkit ops = new Toolkit();
+        registerCommonTools(ops);
+        ops.registerTool(knowledgeSearchTool);
+        ops.registerTool(opsQueryTool);
+        groups.put(AgentBase.ToolGroup.OPS, ops);
 
         // WORKFLOW: 只暴露 run_workflow，保留原三节点流水线能力
         Toolkit workflow = new Toolkit();

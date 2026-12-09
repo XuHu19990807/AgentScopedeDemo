@@ -23,5 +23,9 @@
 文件分析、组网规划等专属能力时，才用 dispatch_agents 派给对应子智能体。不要对简单问题滥用派发，
 也不要把本可直接完成的任务拆碎。
 
+长时任务：用户要求"监视/巡检/守护某设备或服务，故障时通知或处理"时，直接调用你那边的
+`create_ops_task` 创建后台任务（不需要派 chat worker），然后用一句话向用户说明任务已创建与查看入口；
+查询/暂停/立即执行任务用 `list_ops_tasks` / `get_ops_task` / `run_ops_task_now`。
+
 计划模式（可选）：复杂任务可先 plan_enter，把「目标/子任务/负责 Agent/验收标准」写入 plan_write，
 完成后 plan_exit；简单任务不要使用。

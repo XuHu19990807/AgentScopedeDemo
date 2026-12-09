@@ -2,6 +2,7 @@ package com.cetc28.chat;
 
 import com.cetc28.agentchat.base.AgentBase;
 import com.cetc28.agentchat.base.AgentRegistry;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.cetc28.dto.StreamEvent;
 import com.cetc28.export.ExportFormat;
 import com.cetc28.identity.KnowledgeScopeService;
@@ -16,6 +17,7 @@ import com.cetc28.rag.RagProperties;
 import com.cetc28.rag.RetrievalResult;
 import com.cetc28.agentchat.orchestration.OrchestrationService;
 import com.cetc28.map.MapCommand;
+import com.cetc28.ops.service.OpsChatContext;
 import io.agentscope.harness.agent.HarnessAgent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,6 +69,7 @@ public class ChatService {
     private final RagContextBuilder ragContextBuilder;
     private final RagProperties ragProperties;
     private final ModelRuntime modelRuntime;
+    private final OpsChatContext opsChatContext;
 
     @Value("${chat.heartbeat-seconds:15}")
     private long heartbeatSeconds = 15;
@@ -111,6 +114,7 @@ public class ChatService {
                        RagContextBuilder ragContextBuilder,
                        RagProperties ragProperties,
                        ModelRuntime modelRuntime,
+                       OpsChatContext opsChatContext,
                        @Qualifier("sseHeartbeatScheduler") ScheduledExecutorService heartbeatScheduler) {
         this.agentRegistry = agentRegistry;
         this.store = store;
@@ -128,6 +132,7 @@ public class ChatService {
         this.ragContextBuilder = ragContextBuilder;
         this.ragProperties = ragProperties;
         this.modelRuntime = modelRuntime;
+        this.opsChatContext = opsChatContext;
         this.heartbeatScheduler = heartbeatScheduler;
     }
 
@@ -192,6 +197,8 @@ public class ChatService {
             // 先读取本轮之前的长期画像/记忆，再写入本轮内容：避免用户刚说的话立刻被当成
             // “历史记忆”重复注入，也避免问句被误存为偏好。
             String memoryContext = userProfileService.buildContext(userId, content);
+            // 长时任务摘要：让普通对话也知道"后台正在监控什么、最近有没有故障"
+            String opsContext = opsChatContext.build(userId, conversation.getId());
             memoryService.rememberIfRequested(userId, content);
             if (conversation.getTitle() == null || conversation.getTitle().isBlank()) {
                 String titleSource = typedContent.isEmpty() && !attachments.isEmpty()
@@ -237,11 +244,14 @@ public class ChatService {
             if (selection.fallbackReason() != null) {
                 meta.put("modelFallbackReason", selection.fallbackReason());
             }
+            if (!opsContext.isBlank()) {
+                meta.put("ops", true);
+            }
             publisher.send(emitter, "meta", meta);
             sendSources(emitter, knowledge);
 
             Flux<StreamEvent> events = eventsFor(mode, content, conversation.getId(), userId,
-                    fileContext, memoryContext, knowledge, parallel, selection.profileId(),
+                    fileContext, memoryContext, opsContext, knowledge, parallel, selection.profileId(),
                     citationCollector);
             RunContext finalRun = run;
             Disposable disposable = events
@@ -310,6 +320,7 @@ public class ChatService {
 
     private Flux<StreamEvent> eventsFor(ChatMode mode, String content, String conversationId,
                                         String userId, String fileContext, String memoryContext,
+                                        String opsContext,
                                         KnowledgeContext knowledge, boolean parallel,
                                         String modelProfileId, CitationCollector citationCollector) {
         if (mode == ChatMode.ORCHESTRATE) {
@@ -318,6 +329,10 @@ public class ChatService {
             StringBuilder orchestrationContext = new StringBuilder();
             if (memoryContext != null && !memoryContext.isBlank()) {
                 orchestrationContext.append("[用户偏好与画像]\n").append(memoryContext);
+            }
+            if (opsContext != null && !opsContext.isBlank()) {
+                if (orchestrationContext.length() > 0) orchestrationContext.append("\n\n");
+                orchestrationContext.append(opsContext);
             }
             if (knowledge != null && !knowledge.injected().isEmpty()) {
                 if (orchestrationContext.length() > 0) orchestrationContext.append("\n\n");
@@ -339,6 +354,10 @@ public class ChatService {
         StringBuilder context = new StringBuilder();
         if (memoryContext != null && !memoryContext.isBlank()) {
             context.append("[用户偏好与画像]\n").append(memoryContext);
+        }
+        if (opsContext != null && !opsContext.isBlank()) {
+            if (context.length() > 0) context.append("\n\n");
+            context.append(opsContext);
         }
         if (knowledge != null && !knowledge.injected().isEmpty()) {
             if (context.length() > 0) context.append("\n\n");
@@ -760,6 +779,49 @@ public class ChatService {
                 run.getRunId(), record.getCallId(), record.getName(),
                 record.getCallMs(), record.getToolMs(), record.getResultMs(), record.getState());
         publisher.send(run.getEmitter(), "tool_end", toolEndPayload(record));
+        if ("ok".equals(record.getStatus())) {
+            maybeSendOpsCard(run, record);
+        }
+    }
+
+    /**
+     * 对话内调用长时任务工具后，把工具结果同时以 ops_card 事件推给前端，
+     * 让用户当场看到可点击的任务卡（历史里的 task_card 由 ConversationPoster 落库）。
+     */
+    private void maybeSendOpsCard(RunContext run, ToolCallRecord record) {
+        String name = record.getName();
+        if (name == null) return;
+        if (!name.equals("create_ops_task") && !name.equals("run_ops_task_now") && !name.equals("get_ops_task")) {
+            return;
+        }
+        String preview = record.getPreview();
+        if (preview == null || preview.isBlank()) return;
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            // 工具结果是"文本形式的 JSON"，preview 里常常是带引号的再一层 JSON，需要解两层。
+            Object parsed = mapper.readValue(preview, Object.class);
+            if (parsed instanceof String inner) {
+                parsed = mapper.readValue(inner, Object.class);
+            }
+            if (!(parsed instanceof Map<?, ?> raw)) return;
+            Map<String, Object> data = new LinkedHashMap<>();
+            raw.forEach((k, v) -> data.put(String.valueOf(k), v));
+            if (data.get("taskId") == null && data.get("task") instanceof Map<?, ?> task) {
+                task.forEach((k, v) -> data.putIfAbsent(String.valueOf(k), v));
+            }
+            if (!Boolean.TRUE.equals(data.get("ok"))) return;
+            Map<String, Object> card = new LinkedHashMap<>();
+            card.put("taskId", data.get("taskId"));
+            card.put("runId", data.get("runId"));
+            card.put("title", data.get("title"));
+            card.put("status", data.get("status"));
+            card.put("intervalSeconds", data.get("intervalSeconds"));
+            card.put("autoLevel", data.get("autoLevel"));
+            card.put("link", data.get("link"));
+            publisher.send(run.getEmitter(), "ops_card", card);
+        } catch (Exception e) {
+            log.debug("ops_card 解析失败: {}", e.getMessage());
+        }
     }
 
     /** 收尾时把仍然 running 的工具关掉，避免卡片永远停在"运行中" */

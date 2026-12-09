@@ -1,6 +1,7 @@
 import { initChat } from './chat.js';
 import { initSessions } from './sessions.js';
 import { initConsole, openConsole } from './console.js';
+import { initOps } from './ops.js';
 import { initEarthBridge, resetEarthSession } from './map-bridge.js';
 import { get } from './api.js';
 import { on, emit } from './bus.js';
@@ -98,7 +99,16 @@ function initUserChip() {
       if (action === 'profile') openConsole('profile');
       else if (action === 'memory') openConsole('memory');
       else if (action === 'admin') openConsole(authState().admin ? 'users' : 'overview');
-      else if (action === 'login') location.href = loginPath();
+      else if (action === 'login') {
+        // 已登录时先退出当前会话，否则登录页会因 /api/auth/me 仍为已登录而立刻回跳，
+        // 导致“登录 / 切换账号”实际切换不了账号。
+        if (authState().authenticated) {
+          resetUserSurface();
+          resetEarthSession();
+          await logout({ redirect: false });
+        }
+        location.href = loginPath();
+      }
       else if (action === 'logout') {
         resetUserSurface();
         resetEarthSession();
@@ -150,6 +160,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initChat();
   initSessions();
   initConsole();
+  initOps();
   initMobile();
   initUserChip();
   refreshHealth();

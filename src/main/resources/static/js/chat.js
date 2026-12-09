@@ -323,6 +323,10 @@ async function send(text, regenerateFromSeq, fileIdsOverride) {
               updateAgentTool(assistant, data);
               break;
             }
+            case 'ops_card': {
+              appendOpsCard(assistant, data);
+              break;
+            }
             case 'sources': {
               renderSources(assistant, data);
               break;
@@ -441,6 +445,8 @@ function renderHistory(messages) {
       state.lastUserText = message.content;
       state.lastUserFileIds = attachments.map((item) => item.id);
       state.lastUserAttachments = attachments;
+    } else if (message.kind && message.kind !== 'text') {
+      appendCardMessage(message);
     } else {
       const element = createAssistant();
       element._mapCommands = message.mapCommands || [];
@@ -487,6 +493,79 @@ function appendUser(text, seq, attachments) {
   }
   container.appendChild(element);
   scrollToBottom();
+}
+
+/**
+ * 长时任务卡片。
+ *
+ * 两种来源：
+ * - 实时：create_ops_task 等工具返回后，后端在 tool_end 之后补发 ops_card 事件；
+ * - 历史：ChatMessage.kind != text，由 ConversationPoster 落库（task_card /
+ *   incident_card / approval_card / report_card），刷新后仍能看到并点进任务中心。
+ */
+function appendCardMessage(message) {
+  const card = buildOpsCard(message.kind, message.refs || {}, message.content || '');
+  $('messages').appendChild(card);
+  scrollToBottom();
+}
+
+function appendOpsCard(assistant, data) {
+  const card = buildOpsCard('task_card', {
+    taskId: data.taskId,
+    runId: data.runId,
+    title: data.title,
+    intervalSeconds: data.intervalSeconds,
+    autoLevel: data.autoLevel,
+  }, '');
+  if (assistant && assistant.parentNode) {
+    assistant.parentNode.insertBefore(card, assistant.nextSibling);
+  } else {
+    $('messages').appendChild(card);
+  }
+  scrollToBottom();
+}
+
+function buildOpsCard(kind, refs, text) {
+  const element = document.createElement('div');
+  element.className = 'msg ops-card';
+  const title = escapeHtml(refs.title || text || '长时任务');
+  let meta = '';
+  let primaryLabel = '打开任务中心';
+  let primaryHash = '#/ops';
+  if (kind === 'incident_card') {
+    meta = `${refs.severity ? `<span class="ops-pill fail">${escapeHtml(refs.severity)}</span> ` : ''}${escapeHtml(text || '')}`;
+    primaryLabel = '查看诊断与处置';
+    primaryHash = refs.incidentId ? `#/ops/incidents/${encodeURIComponent(refs.incidentId)}` : '#/ops/incidents';
+  } else if (kind === 'approval_card') {
+    meta = `处置级别 ${escapeHtml(refs.actionLevel || 'R2')} · ${escapeHtml(text || '')}`;
+    primaryLabel = '去审批';
+    primaryHash = '#/ops/approvals';
+  } else if (kind === 'report_card') {
+    meta = escapeHtml(text || '');
+    primaryLabel = '查看任务';
+    primaryHash = refs.taskId ? `#/ops/tasks/${encodeURIComponent(refs.taskId)}` : '#/ops/tasks';
+  } else {
+    const parts = [];
+    if (refs.intervalSeconds) parts.push(`每 ${refs.intervalSeconds} 秒检查`);
+    if (refs.autoLevel) parts.push(`自动处置上限 ${escapeHtml(refs.autoLevel)}`);
+    meta = parts.join(' · ');
+    primaryHash = refs.taskId ? `#/ops/tasks/${encodeURIComponent(refs.taskId)}` : '#/ops/tasks';
+  }
+  const runHash = refs.runId ? `#/ops/runs/${encodeURIComponent(refs.runId)}` : '';
+  element.innerHTML = `
+    <div class="head"><span>🛰️</span><b>${title}</b></div>
+    <div class="meta">${meta}</div>
+    <div class="foot">
+      <button type="button" class="primary" data-open="${escapeHtml(primaryHash)}">${primaryLabel}</button>
+      ${runHash ? `<button type="button" data-open="${escapeHtml(runHash)}">查看运行</button>` : ''}
+    </div>`;
+  element.querySelectorAll('button[data-open]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const hash = button.dataset.open;
+      if (hash) emit('ops:open', { hash });
+    });
+  });
+  return element;
 }
 
 function createAssistant() {

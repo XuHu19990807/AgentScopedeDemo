@@ -1,6 +1,7 @@
 // 全屏管理控制台：概览 / 知识库 / MCP / 技能 / 记忆 / 日志 / 设置
 import { get, post, del, upload } from './api.js';
 import { escapeHtml, renderMarkdown, enhance } from './markdown.js';
+import { pageSlice, bindPager, pagerHtml, clampOffset } from './pager.js';
 
 const SECTIONS = {
   overview: { title: '概览', subtitle: '智能体、知识库与运行时状态' },
@@ -17,6 +18,7 @@ const SECTIONS = {
 };
 
 const state = { section: 'overview', timer: null, opened: false };
+const memoryState = { offset: 0, size: 10 };
 
 /* ---------------- 对外入口 ---------------- */
 
@@ -488,7 +490,10 @@ async function renderSkills(body) {
 
 async function renderMemory(body) {
   const memories = await get('/api/memory');
-  const rows = (memories || []).map((memory) => `
+  const total = (memories || []).length;
+  memoryState.offset = clampOffset(memoryState.offset, total, memoryState.size);
+  const pageItems = pageSlice(memories || [], memoryState.offset, memoryState.size);
+  const rows = pageItems.map((memory) => `
     <tr>
       <td class="cs-mono">${escapeHtml(memory.key)}</td>
       <td>${escapeHtml(memory.value)}</td>
@@ -506,6 +511,7 @@ async function renderMemory(body) {
           <thead><tr><th>Key</th><th>内容</th><th></th></tr></thead>
           <tbody>${rows || '<tr><td colspan="3" class="empty">暂无记忆</td></tr>'}</tbody>
         </table>
+        <div class="cs-pager" id="memoryPager"></div>
       </section>
       <section class="cs-card">
         <div class="cs-card-head"><h2>新增记忆</h2><span class="cs-sub">会注入到该用户的对话上下文</span></div>
@@ -552,6 +558,20 @@ async function renderMemory(body) {
       toast(error.message || '添加失败', 'error');
     }
   });
+
+  const pager = body.querySelector('#memoryPager');
+  if (pager) {
+    pager.innerHTML = pagerHtml({ total, pageSize: memoryState.size, offset: memoryState.offset, unit: '条记忆' });
+    bindPager(pager, {
+      total,
+      pageSize: memoryState.size,
+      offset: memoryState.offset,
+      onChange: (offset) => {
+        memoryState.offset = offset;
+        renderMemory(body);
+      },
+    });
+  }
 }
 
 /* ---------------- 日志 ---------------- */

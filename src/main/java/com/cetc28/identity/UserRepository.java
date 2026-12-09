@@ -61,8 +61,10 @@ public class UserRepository {
         List<Object> args = new ArrayList<>();
         appendQuery(sql, args, query);
         sql.append(" ORDER BY CREATED_AT DESC) T WHERE ROWNUM <= ?) WHERE RN > ?");
-        args.add(Math.max(1, limit));
-        args.add(Math.max(0, offset));
+        int size = Math.max(1, limit);
+        int start = Math.max(0, offset);
+        args.add(start + size);
+        args.add(start);
         return jdbc.query(sql.toString(), MAPPER, args.toArray());
     }
 
@@ -103,6 +105,11 @@ public class UserRepository {
     public void setEnabled(String userId, boolean enabled, long updatedAt) {
         jdbc.update("UPDATE AUTH_USER SET ENABLED = ?, UPDATED_AT = ? WHERE USER_ID = ?",
                 enabled ? 1 : 0, updatedAt, userId);
+    }
+
+    /** 物理删除账号（关联的角色/授权/画像由调用方先清理）。 */
+    public void deleteById(String userId) {
+        jdbc.update("DELETE FROM AUTH_USER WHERE USER_ID = ?", userId);
     }
 
     public List<String> findRoleIds(String userId) {

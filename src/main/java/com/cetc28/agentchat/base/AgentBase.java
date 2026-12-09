@@ -70,7 +70,8 @@ import java.util.stream.Collectors;
  */
 public abstract class AgentBase {
 
-    public enum ToolGroup { NONE, BASE, WITH_MCP, NETWORK, FILE, KNOWLEDGE, ORCHESTRATOR, WORKFLOW }
+    /** 工具分组；OPS 为长时任务诊断 Agent 专用（只读 + 知识检索）。 */
+    public enum ToolGroup { NONE, BASE, WITH_MCP, NETWORK, FILE, KNOWLEDGE, ORCHESTRATOR, WORKFLOW, OPS }
 
     protected final Logger log = LoggerFactory.getLogger(getClass());
 

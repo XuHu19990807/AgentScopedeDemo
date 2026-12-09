@@ -70,6 +70,16 @@ public class GrantRepository {
                 subjectType, subjectId);
     }
 
+    public void deleteByDomain(String domain) {
+        jdbc.update("DELETE FROM AUTH_KB_GRANT WHERE DOMAIN_KEY = ?", domain);
+    }
+
+    public long countByDomain(String domain) {
+        Long count = jdbc.queryForObject("SELECT COUNT(*) FROM AUTH_KB_GRANT WHERE DOMAIN_KEY = ?",
+                Long.class, domain);
+        return count == null ? 0 : count;
+    }
+
     public List<String> listDistinctDomains() {
         return jdbc.queryForList("SELECT DISTINCT DOMAIN_KEY FROM AUTH_KB_GRANT ORDER BY DOMAIN_KEY",
                 String.class);

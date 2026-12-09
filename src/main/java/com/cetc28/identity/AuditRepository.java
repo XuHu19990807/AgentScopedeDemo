@@ -29,9 +29,26 @@ public class AuditRepository {
     }
 
     public List<AuditEntry> list(int limit) {
+        return list(limit, 0);
+    }
+
+    /** 按时间倒序分页；DM 用嵌套 ROWNUM 实现 offset/limit。 */
+    public List<AuditEntry> list(int limit, int offset) {
+        int size = Math.max(1, limit);
+        int start = Math.max(0, offset);
         return jdbc.query("SELECT * FROM (SELECT T.*, ROWNUM RN FROM (SELECT * FROM AUTH_AUDIT "
-                        + "ORDER BY CREATED_AT DESC) T WHERE ROWNUM <= ?) WHERE RN > 0",
-                MAPPER, Math.max(1, limit));
+                        + "ORDER BY CREATED_AT DESC) T WHERE ROWNUM <= ?) WHERE RN > ?",
+                MAPPER, start + size, start);
+    }
+
+    public long count() {
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM AUTH_AUDIT", Long.class);
+        return total == null ? 0L : total;
+    }
+
+    /** 删除早于 cutoff（毫秒时间戳）的审计记录，返回删除行数。 */
+    public int deleteOlderThan(long cutoff) {
+        return jdbc.update("DELETE FROM AUTH_AUDIT WHERE CREATED_AT < ?", cutoff);
     }
 
     private static String truncate(String value, int max) {

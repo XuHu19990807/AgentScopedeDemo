@@ -134,6 +134,18 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * 身份/权限业务异常 — 保留 IdentityException 携带的 HTTP 状态码（401/403/404/409/429/503），
+     * 避免落到兜底处理器后统一变成 500、前端拿不到具体原因。
+     */
+    @ExceptionHandler(com.cetc28.identity.IdentityException.class)
+    public ResponseEntity<Map<String, Object>> handleIdentity(com.cetc28.identity.IdentityException e) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", e.getMessage() == null ? "请求失败" : e.getMessage());
+        body.put("status", e.status().value());
+        return ResponseEntity.status(e.status()).body(body);
+    }
+
+    /**
      * 兜底异常 — 返回统一 JSON，避免把堆栈或 Whitelabel 页面暴露给前端
      */
     @ExceptionHandler(Exception.class)
